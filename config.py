@@ -14,7 +14,8 @@ USER_AGENT = (
     "freelance-dev-feed-reader)"
 )
 
-GEMINI_MODELS = ("gemini-2.5-flash", "gemini-2.0-flash")
+GITHUB_MODELS_ENDPOINT = "https://models.github.ai/inference/chat/completions"
+GITHUB_MODELS_MODEL = "openai/gpt-4o-mini"
 MAX_AI_EVALUATIONS = 12
 AI_PACE_SECONDS = 2.0
 MIN_ALERT_SCORE = 7

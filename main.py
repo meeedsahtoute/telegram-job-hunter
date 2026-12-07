@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 
 from ai_filter import evaluate_jobs, passes_keyword_prefilter
-from config import MAX_AI_EVALUATIONS, MIN_ALERT_SCORE
+from config import MIN_ALERT_SCORE
 from notifier import notify_matches, send_test_message
 from scrapers import scrape_all
 from state import filter_unseen, load_seen_ids, save_seen_ids
@@ -15,7 +14,10 @@ from state import filter_unseen, load_seen_ids, save_seen_ids
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Hunt freelance & remote dev jobs, filter with Gemini, and alert on Telegram."
+        description=(
+            "Hunt freelance & remote dev jobs, filter with GitHub Models "
+            "(with local fallback), and alert on Telegram."
+        )
     )
     parser.add_argument(
         "--dry-run",
@@ -30,24 +32,14 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def _print_dry_run_candidates(candidates: list[dict[str, str]]) -> None:
-    print(f"\n[DRY RUN] GEMINI_API_KEY not set. Showing up to {MAX_AI_EVALUATIONS} pre-filtered candidates:")
-    for idx, job in enumerate(candidates[:MAX_AI_EVALUATIONS], start=1):
-        print(f"\n--- Candidate {idx} ---")
-        print(f"Source : {job['source']}")
-        print(f"Title  : {job['title']}")
-        print(f"URL    : {job['url']}")
-        preview = job["description"].replace("\n", " ")[:220]
-        print(f"Preview: {preview}...")
-
-
 def _print_dry_run_results(evaluated: list[dict]) -> None:
-    print(f"\n[DRY RUN] Gemini evaluated {len(evaluated)} candidate(s):")
+    print(f"\n[DRY RUN] Evaluated {len(evaluated)} candidate(s):")
     for idx, item in enumerate(evaluated, start=1):
         job = item["job"]
         ev = item["evaluation"]
+        engine = item.get("engine", "unknown")
         status = "ALERT" if (ev["is_match"] and ev["score"] >= MIN_ALERT_SCORE) else "SKIP"
-        print(f"\n--- Result {idx} [{status}] Score: {ev['score']}/10 ---")
+        print(f"\n--- Result {idx} [{status}] Score: {ev['score']}/10 ({engine}) ---")
         print(f"Source : {job['source']}")
         print(f"Title  : {job['title']}")
         print(f"Budget : {ev['budget']}")
@@ -91,24 +83,20 @@ def main() -> int:
         f"rejected {len(rejected_ids)} listing(s)."
     )
 
-    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
     if args.dry_run:
         if not candidates:
             print("[DRY RUN] No candidates passed the keyword pre-filter.")
             return 0
-        if not gemini_key:
-            _print_dry_run_candidates(candidates)
-            return 0
-        evaluated, _ = evaluate_jobs(candidates, api_key=gemini_key)
+        evaluated, _ = evaluate_jobs(candidates)
         _print_dry_run_results(evaluated)
         return 0
 
     if not candidates:
         save_seen_ids(seen_ids + rejected_ids)
-        print("[INFO] Saved rejected IDs; no Gemini evaluations needed.")
+        print("[INFO] Saved rejected IDs; no evaluations needed.")
         return 0
 
-    evaluated, evaluated_ids = evaluate_jobs(candidates, api_key=gemini_key)
+    evaluated, evaluated_ids = evaluate_jobs(candidates)
     sent_count = notify_matches(evaluated)
     print(f"[INFO] Evaluated {len(evaluated_ids)} candidate(s); sent {sent_count} Telegram alert(s).")
 

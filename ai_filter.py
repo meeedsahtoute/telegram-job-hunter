@@ -1,4 +1,4 @@
-"""Local pre-filtering and Gemini REST API evaluation + pitch generation."""
+"""Local pre-filtering, GitHub Models evaluation, and pure Python fallback."""
 
 from __future__ import annotations
 
@@ -13,13 +13,11 @@ import requests
 from config import (
     AI_PACE_SECONDS,
     CANDIDATE_PROFILE,
-    GEMINI_MODELS,
+    GITHUB_MODELS_ENDPOINT,
+    GITHUB_MODELS_MODEL,
     MAX_AI_EVALUATIONS,
+    MIN_ALERT_SCORE,
     REQUEST_TIMEOUT,
-)
-
-GEMINI_ENDPOINT_TEMPLATE = (
-    "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 )
 
 INCLUDE_KEYWORDS_RE = re.compile(
@@ -43,7 +41,8 @@ EXCLUDE_SENIOR_RE = re.compile(
     r"lead\s+(?:software\s+|full[\s-]?stack\s+|front[\s-]?end\s+|back[\s-]?end\s+)?(?:engineer|developer)|"
     r"architect|director\s+of\s+engineering|vp\s+of\s+engineering|head\s+of\s+engineering|"
     r"copywriter|content\s+writer|freelance\s+writer|content\s+reviewer|"
-    r"talent\s+operations|onboarding\s+coordinator"
+    r"talent\s+operations|onboarding\s+coordinator|office\s+assistant|"
+    r"customer\s+service|produktspezialist"
     r")\b",
     re.IGNORECASE,
 )
@@ -65,6 +64,45 @@ EXCLUDE_US_ONLY_RE = re.compile(
 )
 
 CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+
+BUDGET_LINE_RE = re.compile(
+    r"(?:Salary(?:\s+range)?|Budget|Compensation)\s*:\s*([^\n]+)",
+    re.IGNORECASE,
+)
+MONEY_RE = re.compile(
+    r"(?:[\$€£]\s?\d[\d,]*(?:\.\d+)?\s*[kK]?(?:\s*[-–to]+\s*[\$€£]?\s?\d[\d,]*(?:\.\d+)?\s*[kK]?)?"
+    r"(?:\s*/\s*(?:hr|hour|mo|month|year|yr))?)",
+    re.IGNORECASE,
+)
+
+FRENCH_HINT_RE = re.compile(
+    r"\b(recherche|développeur|developpeur|besoin\s+d['’]|site\s+web|création|"
+    r"bonjour|avec\s+expérience|pour\s+notre|télétravail|compétences|temps\s+plein)\b",
+    re.IGNORECASE,
+)
+
+FLAGSHIP_RE = re.compile(r"\b(rust|gpui|android\s+tv|streaming)\b", re.IGNORECASE)
+
+NON_CORE_STACK_RE = re.compile(
+    r"\b(c\+\+|c#|golang|databricks|sap\b|salesforce|ruby\s+on\s+rails|rails|swift|kotlin|"
+    r"embedded|firmware|wordpress\s+theme)\b",
+    re.IGNORECASE,
+)
+
+STACK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("Next.js", re.compile(r"\bnext\.?js\b", re.IGNORECASE)),
+    ("React", re.compile(r"\breact(?:\.?js)?\b", re.IGNORECASE)),
+    ("TypeScript", re.compile(r"\btypescript\b", re.IGNORECASE)),
+    ("JavaScript", re.compile(r"\bjavascript\b|\bjs\b", re.IGNORECASE)),
+    ("Tailwind CSS", re.compile(r"\btailwind(?:\s*css)?\b", re.IGNORECASE)),
+    ("HTML/CSS", re.compile(r"\bhtml\b|\bcss\b", re.IGNORECASE)),
+    ("Laravel", re.compile(r"\blaravel\b", re.IGNORECASE)),
+    ("PHP", re.compile(r"\bphp\b", re.IGNORECASE)),
+    ("MySQL", re.compile(r"\bmysql\b", re.IGNORECASE)),
+    ("Prisma", re.compile(r"\bprisma\b", re.IGNORECASE)),
+    ("Python", re.compile(r"\bpython\b", re.IGNORECASE)),
+    ("Rust", re.compile(r"\brust\b", re.IGNORECASE)),
+)
 
 
 def passes_keyword_prefilter(job: dict[str, str]) -> bool:
@@ -108,7 +146,7 @@ def _build_prompt(job: dict[str, str]) -> str:
         '  "is_match": boolean,\n'
         '  "score": integer from 1 to 10,\n'
         '  "budget": string (extracted budget/rate/salary or "Not specified"),\n'
-        '  "darija_summary": string (1-2 short, natural Moroccan Darija sentences in Latin or Arabic script explaining what the client wants),\n'
+        '  "darija_summary": string (1-2 short, natural Moroccan Darija sentences explaining what the client wants),\n'
         '  "pitch": string\n'
         "}\n\n"
         "SCORING RULES:\n"
@@ -145,7 +183,7 @@ def _strip_json_fences(raw_text: str) -> dict[str, Any]:
         if isinstance(parsed, dict):
             return parsed
 
-    raise ValueError("Gemini response did not contain a valid JSON object.")
+    raise ValueError("Model response did not contain a valid JSON object.")
 
 
 def _normalize_ai_result(data: dict[str, Any]) -> dict[str, Any]:
@@ -158,7 +196,7 @@ def _normalize_ai_result(data: dict[str, Any]) -> dict[str, Any]:
     budget = str(data.get("budget") or "Not specified").strip() or "Not specified"
     darija = str(data.get("darija_summary") or "").strip()
     pitch = str(data.get("pitch") or "").strip()
-    is_match = bool(data.get("is_match", False))
+    is_match = bool(data.get("is_match", score >= MIN_ALERT_SCORE))
 
     return {
         "is_match": is_match,
@@ -169,72 +207,244 @@ def _normalize_ai_result(data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _call_gemini_model(model: str, prompt: str, api_key: str) -> dict[str, Any]:
-    url = GEMINI_ENDPOINT_TEMPLATE.format(model=model)
-    headers = {
-        "Content-Type": "application/json",
-        "x-goog-api-key": api_key,
-    }
-    payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "temperature": 0.3,
-            "responseMimeType": "application/json",
-        },
+def _extract_budget(text: str) -> str:
+    line_match = BUDGET_LINE_RE.search(text)
+    if line_match:
+        candidate = line_match.group(1).strip()
+        if candidate and candidate.lower() not in {
+            "to be discussed",
+            "to be agreed",
+            "tbd",
+            "n/a",
+            "none",
+        }:
+            return candidate[:80]
+
+    money_match = MONEY_RE.search(text)
+    if money_match:
+        return money_match.group(0).strip()
+
+    return "Not specified"
+
+
+def _detect_work_focus(combined_lower: str) -> tuple[str, str]:
+    """Return (english_focus, darija_focus) describing the job's core deliverable."""
+    if any(k in combined_lower for k in ("landing page", "responsive", "css", "ui fix", "tailwind")):
+        return (
+            "building a clean, responsive UI and landing page",
+            "tqwiyya o tslah dyal UI/landing page responsive",
+        )
+    if any(k in combined_lower for k in ("bug", "fix", "issue", "error", "debug")):
+        return (
+            "tracking down and fixing the bugs",
+            "tslah dyal chi bugs o mochkilat f l-code",
+        )
+    if any(k in combined_lower for k in ("scrap", "automation", "script", "bot")):
+        return (
+            "writing a reliable Python automation/scraping script",
+            "script dyal Python l-scraping wla automation",
+        )
+    if any(k in combined_lower for k in ("api", "integration", "webhook", "backend", "laravel", "mysql")):
+        return (
+            "handling the backend logic and API integration",
+            "khdma f l-backend o integration dyal l-API",
+        )
+    return (
+        "shipping the web features cleanly from frontend to backend",
+        "tqwiyya dyal web app wla features jdad",
+    )
+
+
+def _evaluate_locally(job: dict[str, str]) -> dict[str, Any]:
+    """Pure Python keyword scorer + dynamic pitch & Darija summary fallback."""
+    title = job.get("title", "")
+    description = job.get("description", "")
+    source = job.get("source", "")
+    combined = f"{title}\n{description}"
+    combined_lower = combined.lower()
+
+    matched_stack = [name for name, pattern in STACK_PATTERNS if pattern.search(combined)]
+    budget = _extract_budget(combined)
+
+    score = 5
+    score += min(3, len(matched_stack))
+    if any(k in source.lower() for k in ("reddit", "forhire", "slavelabour")):
+        score += 1
+    if any(
+        k in combined_lower
+        for k in (
+            "freelance",
+            "contract",
+            "quick fix",
+            "bug fix",
+            "landing page",
+            "scraping",
+            "automation",
+            "junior",
+            "entry-level",
+            "entry level",
+            "full-stack",
+            "fullstack",
+        )
+    ):
+        score += 1
+    if budget != "Not specified":
+        score += 1
+
+    if NON_CORE_STACK_RE.search(combined) and len(matched_stack) <= 1:
+        score -= 2
+    if any(k in title.lower() for k in ("director", "vp ", "principal", "staff ")):
+        score -= 3
+
+    score = max(1, min(10, score))
+    is_match = score >= MIN_ALERT_SCORE
+
+    stack_label = ", ".join(matched_stack[:3]) if matched_stack else "Next.js, React, Python, and Laravel"
+    en_focus, darija_focus = _detect_work_focus(combined_lower)
+    portfolio = CANDIDATE_PROFILE["portfolio"]
+
+    flagship_note_en = ""
+    flagship_note_fr = ""
+    if FLAGSHIP_RE.search(combined):
+        flagship_note_en = " I also built M-Assahtout-TV in Rust/GPUI + Android TV."
+        flagship_note_fr = " J'ai aussi développé M-Assahtout-TV en Rust/GPUI et Android TV."
+
+    is_french = len(FRENCH_HINT_RE.findall(combined)) >= 2
+    clean_title = title.split(" - ")[0].strip()[:70] or "your project"
+
+    if is_french:
+        pitch = (
+            f"Bonjour, je suis Mohammed, développeur full-stack ({stack_label}). "
+            f"Votre annonce pour \"{clean_title}\" correspond exactement à ce que je fais au quotidien.{flagship_note_fr} "
+            f"Je peux m'en charger rapidement avec un code propre et prêt pour la production. "
+            f"Voici mon portfolio : {portfolio} — dispo pour en discuter quand vous voulez."
+        )
+    else:
+        pitch = (
+            f"Hi! I'm Mohammed, a full-stack developer working daily with {stack_label}. "
+            f"I read your post for \"{clean_title}\" and can help by {en_focus} cleanly and quickly.{flagship_note_en} "
+            f"You can see my recent work here: {portfolio}. Happy to jump in right away if you'd like to share the details."
+        )
+
+    budget_darija = f" (Budget: {budget})" if budget != "Not specified" else ""
+    darija_summary = (
+        f"Had l-poste f {source or 'remote'} kayqelleb 3la developer f {stack_label} "
+        f"bach ydir {darija_focus}{budget_darija}."
+    )
+
+    return {
+        "is_match": is_match,
+        "score": score,
+        "budget": budget,
+        "darija_summary": darija_summary,
+        "pitch": pitch,
     }
 
-    resp = requests.post(url, headers=headers, json=payload, timeout=REQUEST_TIMEOUT)
+
+def _call_github_models(prompt: str, token: str) -> dict[str, Any]:
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+        "Accept": "application/vnd.github+json",
+    }
+    payload = {
+        "model": GITHUB_MODELS_MODEL,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "You evaluate freelance and developer job postings for a candidate. "
+                    "Return ONLY a valid JSON object matching the requested schema."
+                ),
+            },
+            {"role": "user", "content": prompt},
+        ],
+        "temperature": 0.3,
+        "response_format": {"type": "json_object"},
+    }
+
+    resp = requests.post(
+        GITHUB_MODELS_ENDPOINT,
+        headers=headers,
+        json=payload,
+        timeout=REQUEST_TIMEOUT,
+    )
     resp.raise_for_status()
     body = resp.json()
 
-    candidates = body.get("candidates") or []
-    if not candidates:
-        raise ValueError(f"No candidates returned by {model}")
+    choices = body.get("choices") or []
+    if not choices:
+        raise ValueError("No choices returned by GitHub Models.")
 
-    parts = candidates[0].get("content", {}).get("parts") or []
-    text = "".join(str(part.get("text") or "") for part in parts).strip()
-    if not text:
-        raise ValueError(f"Empty text returned by {model}")
+    content = str(choices[0].get("message", {}).get("content") or "").strip()
+    if not content:
+        raise ValueError("Empty content returned by GitHub Models.")
 
-    parsed = _strip_json_fences(text)
+    parsed = _strip_json_fences(content)
     return _normalize_ai_result(parsed)
 
 
-def evaluate_job(job: dict[str, str], api_key: str) -> dict[str, Any] | None:
-    """Evaluate one job via Gemini REST API with automatic model fallback."""
-    prompt = _build_prompt(job)
-    last_error: Exception | None = None
+def evaluate_job(job: dict[str, str], github_token: str | None = None) -> tuple[dict[str, Any], str]:
+    """Evaluate one job via GitHub Models, falling back to local Python scoring."""
+    token = (github_token if github_token is not None else os.getenv("GITHUB_TOKEN", "")).strip()
+    if not token:
+        return _evaluate_locally(job), "local-fallback"
 
-    for model in GEMINI_MODELS:
-        try:
-            return _call_gemini_model(model, prompt, api_key)
-        except Exception as exc:
-            last_error = exc
-            print(f"[WARN] Gemini model {model} failed for '{job.get('title', '')[:60]}': {exc}")
-
-    print(f"[ERROR] All Gemini models failed for job {job.get('id')}: {last_error}")
-    return None
+    try:
+        prompt = _build_prompt(job)
+        return _call_github_models(prompt, token), GITHUB_MODELS_MODEL
+    except Exception as exc:
+        print(
+            f"[WARN] GitHub Models failed for '{job.get('title', '')[:60]}' ({exc}); "
+            "using local fallback."
+        )
+        return _evaluate_locally(job), "local-fallback"
 
 
 def evaluate_jobs(
-    jobs: list[dict[str, str]], api_key: str | None = None
+    jobs: list[dict[str, str]], github_token: str | None = None
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Evaluate up to MAX_AI_EVALUATIONS jobs and return (results, evaluated_ids)."""
-    key = api_key or os.getenv("GEMINI_API_KEY", "").strip()
-    if not key:
-        raise RuntimeError("GEMINI_API_KEY environment variable is not set.")
+    token = (github_token if github_token is not None else os.getenv("GITHUB_TOKEN", "")).strip()
+    if not token:
+        print("[INFO] GITHUB_TOKEN not set; using local Python scorer & pitch fallback.")
 
     results: list[dict[str, Any]] = []
     evaluated_ids: list[str] = []
     batch = jobs[:MAX_AI_EVALUATIONS]
+    ai_rate_limited = False
 
     for idx, job in enumerate(batch):
-        if idx > 0:
+        use_token = "" if ai_rate_limited else token
+        if idx > 0 and use_token:
             time.sleep(AI_PACE_SECONDS)
+
         evaluated_ids.append(job["id"])
-        evaluation = evaluate_job(job, key)
-        if evaluation is None:
-            continue
-        results.append({"job": job, "evaluation": evaluation})
+        if not use_token:
+            evaluation = _evaluate_locally(job)
+            engine = "local-fallback"
+        else:
+            try:
+                evaluation = _call_github_models(_build_prompt(job), use_token)
+                engine = GITHUB_MODELS_MODEL
+            except requests.HTTPError as exc:
+                status = exc.response.status_code if exc.response is not None else None
+                if status in (401, 403, 429):
+                    ai_rate_limited = True
+                print(
+                    f"[WARN] GitHub Models HTTP error for '{job.get('title', '')[:60]}' ({exc}); "
+                    "falling back to local evaluator."
+                )
+                evaluation = _evaluate_locally(job)
+                engine = "local-fallback"
+            except Exception as exc:
+                print(
+                    f"[WARN] GitHub Models failed for '{job.get('title', '')[:60]}' ({exc}); "
+                    "falling back to local evaluator."
+                )
+                evaluation = _evaluate_locally(job)
+                engine = "local-fallback"
+
+        results.append({"job": job, "evaluation": evaluation, "engine": engine})
 
     return results, evaluated_ids
