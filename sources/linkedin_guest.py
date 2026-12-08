@@ -47,10 +47,12 @@ def parse_linkedin_guest_html(html_text: str, query_label: str = "") -> list[Job
 
         published = str(time_el.get("datetime") or "").strip() if time_el else ""
         display_title = f"{title} - {company}" if company else title
+        loc_note = f" ({location})" if location else ""
         desc = (
-            f"Company: {company}\nLocation: {location} (Remote)\n"
-            f"Search Track: {query_label}\nTitle: {title}"
-        ).strip()
+            f"Remote {title} role at {company}{loc_note}."
+            if company
+            else f"Remote {title} role{loc_note}."
+        )
 
         tags = ["LinkedIn", "Remote"]
         if query_label:

@@ -254,23 +254,64 @@ def detect_task_category(job: JobListing) -> str:
     return "Software Engineering"
 
 
-def _extract_focus_phrase(job: JobListing) -> str:
-    """Pull a concise grounded requirement snippet without repeating generic prefixes."""
-    lines = [
-        ln.strip()
-        for ln in (job.description or "").splitlines()
-        if ln.strip()
-        and not ln.lower().startswith(("company:", "location:", "locations:", "region:", "salary:", "tags:", "repository:", "labels:", "external link:"))
-    ]
-    raw = clean_text(" ".join(lines), max_chars=180)
-    if not raw or len(raw) < 25:
-        return clean_text(job.title, max_chars=110)
+METADATA_LABEL_RE = re.compile(
+    r"(?:^|\s)(?:search\s+track|title|company|location|locations|region|posted|source|remote|"
+    r"salary|tags|repository|labels|external\s+link)\s*:\s*",
+    re.IGNORECASE,
+)
 
-    # Grab first clean clause ending cleanly on a word
+
+def _strip_metadata_labels(text: str) -> str:
+    """Remove synthetic scraper labels and normalize whitespace."""
+    cleaned_lines: list[str] = []
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if re.match(
+            r"^(?:search\s+track|title|company|location|locations|region|posted|source|remote|"
+            r"salary|tags|repository|labels|external\s+link)\s*:",
+            stripped,
+            re.IGNORECASE,
+        ):
+            continue
+        cleaned_lines.append(stripped)
+
+    joined = METADATA_LABEL_RE.sub(" ", " ".join(cleaned_lines))
+    return re.sub(r"\s+", " ", joined).strip()
+
+
+def _extract_focus_phrase(job: JobListing) -> str | None:
+    """Pull genuine client prose if present; return None when description is only title/metadata."""
+    raw = clean_text(_strip_metadata_labels(job.description or ""), max_chars=220)
+    if not raw or len(raw) < 35:
+        return None
+
+    clean_title = re.sub(r"^\s*\[[^\]]+\]\s*", "", job.title).strip()
+    norm_raw = re.sub(r"[^a-z0-9]+", " ", raw.lower()).strip()
+    norm_title = re.sub(r"[^a-z0-9]+", " ", clean_title.lower()).strip()
+    if norm_raw == norm_title:
+        return None
+    # Detect stub descriptions like "Remote <title> role at <company> (<location>)."
+    if raw.lower().startswith("remote ") and len(raw) < 120 and norm_title[:25] in norm_raw:
+        return None
+
     sentence = re.split(r"(?<=[.!?])\s+", raw)[0].strip()
-    if len(sentence) > 130:
-        sentence = sentence[:127].rsplit(" ", 1)[0].rstrip(" ,;:-") + "..."
+    if len(sentence) < 28 or re.sub(r"[^a-z0-9]+", " ", sentence.lower()).strip() == norm_title:
+        return None
+    if len(sentence) > 125:
+        sentence = sentence[:122].rsplit(" ", 1)[0].rstrip(" ,;:-") + "..."
     return sentence
+
+
+def _clean_role_title(job: JobListing) -> str:
+    title = re.sub(r"^\s*\[[^\]]+\]\s*", "", job.title).strip()
+    author = (job.author or "").strip()
+    if author and title.lower().endswith(f" - {author.lower()}"):
+        title = title[: -len(author) - 3].strip()
+    if len(title) > 80:
+        title = title[:77].rsplit(" ", 1)[0].rstrip(" ,;:-|")
+    return title or "this role"
 
 
 def _recipient_greeting(job: JobListing) -> str:
@@ -290,51 +331,58 @@ def _build_human_pitch(
     portfolio_url: str,
 ) -> str:
     greeting = _recipient_greeting(job)
-    clean_title = re.sub(r"^\s*\[[^\]]+\]\s*", "", job.title).strip()
-    short_title = clean_title[:85].rsplit(" ", 1)[0] if len(clean_title) > 85 else clean_title
+    role_title = _clean_role_title(job)
     focus_phrase = _extract_focus_phrase(job)
     stack_str = ", ".join(matched_skills[:3])
 
     if job_type == "Paid Bounty":
         opener = (
-            f"{greeting} I just went through the {short_title} issue"
+            f"{greeting} I reviewed the {role_title} issue"
             + (f" ({stack_str})" if stack_str else "")
-            + " and understand what's needed."
+            + " and understand the scope."
         )
         middle = (
-            f"I can put together a clean, well-tested PR targeting {focus_phrase.rstrip('.')} right away."
+            f"I can submit a clean, tested PR addressing {focus_phrase.rstrip('.')}."
+            if focus_phrase
+            else "I can put together a clean, well-tested PR right away."
         )
     elif task_category == "Automation / Bot":
         opener = (
-            f"{greeting} I saw your post about {short_title}"
+            f"{greeting} Your opening for {role_title} caught my eye"
+            + (f" — I work extensively with {stack_str}" if stack_str else "")
+            + "."
+        )
+        middle = (
+            f"I build reliable automation and backend workflows like this, and can jump directly into {focus_phrase.rstrip('.')}."
+            if focus_phrase
+            else "I build reliable automation pipelines and data workflows, and can step in immediately to ship clean, production-ready code."
+        )
+    elif task_category == "Bug Fix / Feature":
+        opener = (
+            f"{greeting} I'd be glad to help with {role_title}"
             + (f" using {stack_str}" if stack_str else "")
             + "."
         )
         middle = (
-            f"I build reliable bots and data workflows like this — specifically handling cases around {focus_phrase.rstrip('.')}."
-        )
-    elif task_category == "Bug Fix / Feature":
-        opener = (
-            f"{greeting} I'd be glad to jump in on {short_title}"
-            + (f" ({stack_str})" if stack_str else "")
-            + "."
-        )
-        middle = (
-            f"I can trace and ship this cleanly without disrupting existing code, starting from {focus_phrase.rstrip('.')}."
+            f"I can trace and ship this cleanly around {focus_phrase.rstrip('.')} without disrupting existing code."
+            if focus_phrase
+            else "I can trace the issue and ship clean, tested fixes without disrupting existing code."
         )
     else:
         opener = (
-            f"{greeting} Your post for {short_title} caught my eye"
+            f"{greeting} Your opening for a {role_title} caught my eye"
             + (f" — I work regularly with {stack_str}" if stack_str else "")
             + "."
         )
         middle = (
-            f"From your note ({focus_phrase.rstrip('.')}), I can step in directly to deliver production code and clear progress updates."
+            f"Looking at the team's focus on {focus_phrase.rstrip('.')}, I can step in directly to deliver production code and steady progress."
+            if focus_phrase
+            else "I can step in directly to ship clean, production-ready features and keep communication clear and async."
         )
 
     closing = (
-        f"You can check my recent engineering builds at {portfolio_url}. "
-        "Happy to walk through a quick approach if you're still looking for someone."
+        f"You can check my recent work at {portfolio_url}. "
+        "Happy to share a quick implementation note if you're still hiring."
     )
     return f"{opener} {middle} {closing}"
 
