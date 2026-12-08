@@ -2,7 +2,7 @@
   <img src="logo.png" width="130" height="130" alt="Telegram Job Hunter Logo">
 </p>
 
-<h1 align="center">Telegram Job Hunter — GOD-MODE++ (Zero External API Keys)</h1>
+<h1 align="center">Telegram Job Hunter — (Zero External API Keys)</h1>
 
 <p align="center">
   <strong>Autonomous, multi-user Python job intelligence engine and interactive Telegram bot requiring zero external LLM/AI API keys and zero account logins</strong><br>
