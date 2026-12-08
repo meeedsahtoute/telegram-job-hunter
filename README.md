@@ -1,6 +1,13 @@
-# Telegram Job Hunter — GOD-MODE++ (Zero External API Keys)
+<p align="center">
+  <img src="logo.png" width="130" height="130" alt="Telegram Job Hunter Logo">
+</p>
 
-Autonomous, multi-user Python job intelligence engine and interactive Telegram bot requiring **zero external LLM/AI API keys** and **zero account logins** — only `TELEGRAM_BOT_TOKEN` is required (`TELEGRAM_CHAT_ID` optional for CLI / GitHub Actions).
+<h1 align="center">Telegram Job Hunter — GOD-MODE++ (Zero External API Keys)</h1>
+
+<p align="center">
+  <strong>Autonomous, multi-user Python job intelligence engine and interactive Telegram bot requiring zero external LLM/AI API keys and zero account logins</strong><br>
+  Only <code>TELEGRAM_BOT_TOKEN</code> is required (<code>TELEGRAM_CHAT_ID</code> optional for CLI / GitHub Actions).
+</p>
 
 ## Core Modules
 - **`sources/ats_sniper.py` (Direct ATS Company Sniper):** Sweeps ~40 verified active remote-friendly companies directly from public Greenhouse, Lever, and Ashby JSON APIs concurrently (`asyncio.Semaphore(10)`, `6s` timeout).
