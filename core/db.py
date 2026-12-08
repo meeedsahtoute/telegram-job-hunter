@@ -1,13 +1,14 @@
-"""Multi-user SQLite persistence for users, deduplicated job pool, leads, and stats."""
+"""Multi-user SQLite persistence with Ghost Job fingerprinting & Follow-Up CRM."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import re
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -16,7 +17,7 @@ from config import (
     DEFAULT_USER_SKILLS,
     MAX_SEEN_IDS,
     MIN_MATCH_SCORE,
-    PORTFOLIO_URL,
+    OWNER_PROFILE,
     SEEN_JOBS_PATH,
 )
 from sources.models import JobListing
@@ -31,6 +32,17 @@ def compute_job_hash(url: str, fallback_id: str = "") -> str:
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:24]
 
 
+def compute_job_fingerprint(company: str, title: str) -> str:
+    """Normalize (company, title) to catch recurring reposts across URLs."""
+    comp = re.sub(r"[^a-z0-9]+", " ", (company or "").lower()).strip()
+    t = re.sub(r"^\s*\[[^\]]+\]\s*", "", (title or "").lower()).strip()
+    if comp and t.endswith(f"- {comp}"):
+        t = t[: -len(comp) - 2].strip()
+    t_norm = re.sub(r"[^a-z0-9]+", " ", t).strip()
+    raw = f"{comp}|{t_norm}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
+
+
 @contextmanager
 def _connect(db_path: Path = DB_PATH) -> Iterator[sqlite3.Connection]:
     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -40,6 +52,15 @@ def _connect(db_path: Path = DB_PATH) -> Iterator[sqlite3.Connection]:
         yield conn
     finally:
         conn.close()
+
+
+def _ensure_columns(
+    conn: sqlite3.Connection, table: str, column_defs: dict[str, str]
+) -> None:
+    existing = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    for col, ddl in column_defs.items():
+        if col not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
 
 
 def _create_tables(conn: sqlite3.Connection) -> None:
@@ -54,6 +75,11 @@ def _create_tables(conn: sqlite3.Connection) -> None:
             min_score INTEGER NOT NULL DEFAULT 65,
             portfolio_url TEXT NOT NULL,
             alerts_enabled INTEGER NOT NULL DEFAULT 1,
+            full_name TEXT DEFAULT '',
+            location TEXT DEFAULT '',
+            email TEXT DEFAULT '',
+            github_url TEXT DEFAULT '',
+            linkedin_url TEXT DEFAULT '',
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         )
@@ -76,14 +102,14 @@ def _create_tables(conn: sqlite3.Connection) -> None:
             raw_tags TEXT DEFAULT '[]',
             description TEXT DEFAULT '',
             status TEXT NOT NULL DEFAULT 'active',
+            first_seen_at TEXT DEFAULT '',
+            seen_count INTEGER NOT NULL DEFAULT 1,
+            fingerprint TEXT DEFAULT '',
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         )
         """
     )
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_job_id ON jobs(job_id)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status)")
-
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS user_leads (
@@ -94,13 +120,13 @@ def _create_tables(conn: sqlite3.Connection) -> None:
             darija_summary TEXT DEFAULT '',
             custom_pitch TEXT DEFAULT '',
             telegram_message_id INTEGER,
+            applied_at TEXT DEFAULT '',
+            followup_sent INTEGER NOT NULL DEFAULT 0,
             updated_at TEXT NOT NULL,
             PRIMARY KEY (chat_id, job_hash)
         )
         """
     )
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_user_leads_status ON user_leads(chat_id, status)")
-
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS metrics (
@@ -109,51 +135,98 @@ def _create_tables(conn: sqlite3.Connection) -> None:
         )
         """
     )
+
+    # Auto-migrate older v2 databases safely
+    _ensure_columns(
+        conn,
+        "users",
+        {
+            "full_name": "TEXT DEFAULT ''",
+            "location": "TEXT DEFAULT ''",
+            "email": "TEXT DEFAULT ''",
+            "github_url": "TEXT DEFAULT ''",
+            "linkedin_url": "TEXT DEFAULT ''",
+        },
+    )
+    _ensure_columns(
+        conn,
+        "jobs",
+        {
+            "first_seen_at": "TEXT DEFAULT ''",
+            "seen_count": "INTEGER NOT NULL DEFAULT 1",
+            "fingerprint": "TEXT DEFAULT ''",
+        },
+    )
+    _ensure_columns(
+        conn,
+        "user_leads",
+        {
+            "applied_at": "TEXT DEFAULT ''",
+            "followup_sent": "INTEGER NOT NULL DEFAULT 0",
+        },
+    )
+
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_job_id ON jobs(job_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_fingerprint ON jobs(fingerprint)")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_user_leads_status ON user_leads(chat_id, status)"
+    )
+
+    # Backfill first_seen_at / fingerprint if migrated
+    conn.execute(
+        "UPDATE jobs SET first_seen_at = created_at WHERE COALESCE(first_seen_at, '') = ''"
+    )
+
     for key in (
         "total_scanned",
         "paywalls_filtered",
         "non_dev_filtered",
         "leads_sent",
+        "ghost_flagged",
     ):
         conn.execute("INSERT OR IGNORE INTO metrics(key, value) VALUES (?, 0)", (key,))
 
 
 def init_db(db_path: Path = DB_PATH) -> None:
-    """Initialize multi-user schema, migrating legacy v1 tables or seen_jobs.json if needed."""
+    """Initialize multi-user schema, migrating legacy tables or seen_jobs.json if needed."""
     with _connect(db_path) as conn:
-        cols = [
-            r["name"]
-            for r in conn.execute("PRAGMA table_info(jobs)").fetchall()
-        ]
+        cols = [r["name"] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()]
         if cols and "job_hash" not in cols:
             conn.execute("ALTER TABLE jobs RENAME TO legacy_jobs_v1")
             _create_tables(conn)
             now = _utc_now()
-            old_rows = conn.execute("SELECT * FROM legacy_jobs_v1").fetchall()
-            for row in old_rows:
+            for row in conn.execute("SELECT * FROM legacy_jobs_v1").fetchall():
                 row_d = dict(row)
                 url = str(row_d.get("url") or row_d.get("job_id") or "")
-                j_hash = str(row_d.get("url_hash") or "")[:24] or compute_job_hash(url, str(row_d.get("job_id") or ""))
+                j_hash = str(row_d.get("url_hash") or "")[:24] or compute_job_hash(
+                    url, str(row_d.get("job_id") or "")
+                )
+                title = str(row_d.get("title") or url)
+                created = str(row_d.get("created_at") or now)
                 conn.execute(
                     """
                     INSERT OR IGNORE INTO jobs(
                         job_hash, job_id, source, title, url, apply_url, company,
                         contact_method, contact_value, budget, posted_at, raw_tags,
-                        description, status, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, ?, '', '[]', '', ?, ?, ?)
+                        description, status, first_seen_at, seen_count, fingerprint,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, ?, '', '[]', '', ?, ?, 1, ?, ?, ?)
                     """,
                     (
                         j_hash,
                         str(row_d.get("job_id") or j_hash),
                         str(row_d.get("source") or "legacy"),
-                        str(row_d.get("title") or url),
+                        title,
                         url,
                         str(row_d.get("apply_url") or ""),
                         str(row_d.get("contact_method") or "direct_apply"),
                         str(row_d.get("extracted_email") or ""),
                         str(row_d.get("budget") or ""),
                         str(row_d.get("status") or "legacy"),
-                        str(row_d.get("created_at") or now),
+                        created,
+                        compute_job_fingerprint("", title),
+                        created,
                         str(row_d.get("updated_at") or now),
                     ),
                 )
@@ -175,10 +248,11 @@ def init_db(db_path: Path = DB_PATH) -> None:
                         conn.execute(
                             """
                             INSERT OR IGNORE INTO jobs(
-                                job_hash, job_id, source, title, url, status, created_at, updated_at
-                            ) VALUES (?, ?, 'legacy', ?, ?, 'legacy_seen', ?, ?)
+                                job_hash, job_id, source, title, url, status,
+                                first_seen_at, seen_count, fingerprint, created_at, updated_at
+                            ) VALUES (?, ?, 'legacy', ?, ?, 'legacy_seen', ?, 1, ?, ?, ?)
                             """,
-                            (j_hash, key, key, key, now, now),
+                            (j_hash, key, key, key, now, compute_job_fingerprint("", key), now, now),
                         )
             except (OSError, json.JSONDecodeError):
                 pass
@@ -195,6 +269,12 @@ def _row_to_user(row: sqlite3.Row) -> dict[str, Any]:
         skills = list(DEFAULT_USER_SKILLS)
     data["skills"] = skills
     data["alerts_enabled"] = bool(data.get("alerts_enabled", 1))
+    data["full_name"] = data.get("full_name") or OWNER_PROFILE["full_name"]
+    data["location"] = data.get("location") or OWNER_PROFILE["location"]
+    data["email"] = data.get("email") or OWNER_PROFILE["email"]
+    data["github_url"] = data.get("github_url") or OWNER_PROFILE["github_url"]
+    data["linkedin_url"] = data.get("linkedin_url") or OWNER_PROFILE["linkedin_url"]
+    data["portfolio_url"] = data.get("portfolio_url") or OWNER_PROFILE["portfolio_url"]
     return data
 
 
@@ -204,7 +284,6 @@ def get_or_create_user(
     first_name: str = "",
     db_path: Path = DB_PATH,
 ) -> dict[str, Any]:
-    """Return existing user profile or register a new multi-user profile."""
     init_db(db_path)
     cid = str(chat_id).strip()
     now = _utc_now()
@@ -227,8 +306,9 @@ def get_or_create_user(
             """
             INSERT INTO users(
                 chat_id, username, first_name, skills_json, mode,
-                min_score, portfolio_url, alerts_enabled, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, 'all', ?, ?, 1, ?, ?)
+                min_score, portfolio_url, alerts_enabled, full_name, location,
+                email, github_url, linkedin_url, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, 'all', ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 cid,
@@ -236,7 +316,12 @@ def get_or_create_user(
                 first_name,
                 json.dumps(DEFAULT_USER_SKILLS),
                 MIN_MATCH_SCORE,
-                PORTFOLIO_URL,
+                OWNER_PROFILE["portfolio_url"],
+                OWNER_PROFILE["full_name"],
+                OWNER_PROFILE["location"],
+                OWNER_PROFILE["email"],
+                OWNER_PROFILE["github_url"],
+                OWNER_PROFILE["linkedin_url"],
                 now,
                 now,
             ),
@@ -246,15 +331,7 @@ def get_or_create_user(
         return _row_to_user(created)
 
 
-def get_user(chat_id: str, db_path: Path = DB_PATH) -> dict[str, Any] | None:
-    init_db(db_path)
-    with _connect(db_path) as conn:
-        row = conn.execute("SELECT * FROM users WHERE chat_id = ?", (str(chat_id),)).fetchone()
-        return _row_to_user(row) if row else None
-
-
 def list_alert_users(db_path: Path = DB_PATH) -> list[dict[str, Any]]:
-    """Return all users with alerts_enabled = 1 (ensuring env TELEGRAM_CHAT_ID is registered if set)."""
     init_db(db_path)
     default_cid = os.getenv("TELEGRAM_CHAT_ID", "").strip()
     if default_cid:
@@ -264,9 +341,7 @@ def list_alert_users(db_path: Path = DB_PATH) -> list[dict[str, Any]]:
         return [_row_to_user(r) for r in rows]
 
 
-def toggle_user_skill(
-    chat_id: str, skill_key: str, db_path: Path = DB_PATH
-) -> dict[str, Any]:
+def toggle_user_skill(chat_id: str, skill_key: str, db_path: Path = DB_PATH) -> dict[str, Any]:
     user = get_or_create_user(chat_id, db_path=db_path)
     skills = list(user["skills"])
     if skill_key in skills:
@@ -274,11 +349,10 @@ def toggle_user_skill(
             skills.remove(skill_key)
     else:
         skills.append(skill_key)
-    now = _utc_now()
     with _connect(db_path) as conn:
         conn.execute(
             "UPDATE users SET skills_json = ?, updated_at = ? WHERE chat_id = ?",
-            (json.dumps(skills), now, str(chat_id)),
+            (json.dumps(skills), _utc_now(), str(chat_id)),
         )
         conn.commit()
     return get_or_create_user(chat_id, db_path=db_path)
@@ -296,14 +370,39 @@ def set_user_mode(chat_id: str, mode: str, db_path: Path = DB_PATH) -> dict[str,
     return get_or_create_user(chat_id, db_path=db_path)
 
 
-def set_user_portfolio(
-    chat_id: str, portfolio_url: str, db_path: Path = DB_PATH
-) -> dict[str, Any]:
+def set_user_portfolio(chat_id: str, portfolio_url: str, db_path: Path = DB_PATH) -> dict[str, Any]:
     get_or_create_user(chat_id, db_path=db_path)
     with _connect(db_path) as conn:
         conn.execute(
             "UPDATE users SET portfolio_url = ?, updated_at = ? WHERE chat_id = ?",
             (portfolio_url.strip(), _utc_now(), str(chat_id)),
+        )
+        conn.commit()
+    return get_or_create_user(chat_id, db_path=db_path)
+
+
+def set_user_profile(
+    chat_id: str,
+    *,
+    full_name: str = "",
+    email: str = "",
+    portfolio_url: str = "",
+    github_url: str = "",
+    db_path: Path = DB_PATH,
+) -> dict[str, Any]:
+    get_or_create_user(chat_id, db_path=db_path)
+    with _connect(db_path) as conn:
+        conn.execute(
+            """
+            UPDATE users SET
+                full_name = COALESCE(NULLIF(?, ''), full_name),
+                email = COALESCE(NULLIF(?, ''), email),
+                portfolio_url = COALESCE(NULLIF(?, ''), portfolio_url),
+                github_url = COALESCE(NULLIF(?, ''), github_url),
+                updated_at = ?
+            WHERE chat_id = ?
+            """,
+            (full_name.strip(), email.strip(), portfolio_url.strip(), github_url.strip(), _utc_now(), str(chat_id)),
         )
         conn.commit()
     return get_or_create_user(chat_id, db_path=db_path)
@@ -336,25 +435,32 @@ def set_user_min_score(chat_id: str, min_score: int, db_path: Path = DB_PATH) ->
 def upsert_job_pool(
     job: JobListing, status: str = "active", db_path: Path = DB_PATH
 ) -> str:
-    """Insert or update a job in the deduplicated global pool and return its job_hash."""
+    """Insert or update a job in the deduplicated pool, tracking first_seen_at & seen_count."""
     init_db(db_path)
     j_hash = compute_job_hash(job.url, job.id)
+    fp = compute_job_fingerprint(job.author, job.title)
     now = _utc_now()
-    contact_value = job.extracted_email or (job.author if job.contact_method == "reddit_dm" else job.apply_url)
+    contact_value = job.extracted_email or (
+        job.author if job.contact_method == "reddit_dm" else job.apply_url
+    )
     with _connect(db_path) as conn:
         conn.execute(
             """
             INSERT INTO jobs(
                 job_hash, job_id, source, title, url, apply_url, company,
                 contact_method, contact_value, budget, posted_at, raw_tags,
-                description, status, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                description, status, first_seen_at, seen_count, fingerprint,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
             ON CONFLICT(job_hash) DO UPDATE SET
                 apply_url = excluded.apply_url,
                 contact_method = excluded.contact_method,
                 contact_value = CASE WHEN excluded.contact_value != '' THEN excluded.contact_value ELSE jobs.contact_value END,
                 budget = CASE WHEN excluded.budget != '' THEN excluded.budget ELSE jobs.budget END,
                 status = CASE WHEN jobs.status = 'active' THEN excluded.status ELSE jobs.status END,
+                seen_count = COALESCE(jobs.seen_count, 1) + 1,
+                fingerprint = COALESCE(NULLIF(jobs.fingerprint, ''), excluded.fingerprint),
+                first_seen_at = COALESCE(NULLIF(jobs.first_seen_at, ''), excluded.first_seen_at),
                 updated_at = excluded.updated_at
             """,
             (
@@ -373,6 +479,8 @@ def upsert_job_pool(
                 job.description,
                 status,
                 now,
+                fp,
+                now,
                 now,
             ),
         )
@@ -380,10 +488,47 @@ def upsert_job_pool(
     return j_hash
 
 
+def get_pool_ghost_history(
+    jobs: list[JobListing], db_path: Path = DB_PATH
+) -> dict[str, tuple[str, int]]:
+    """Return fingerprint -> (earliest_seen_iso, total_seen_count) for ghost detection."""
+    init_db(db_path)
+    fps = {compute_job_fingerprint(j.author, j.title) for j in jobs}
+    if not fps:
+        return {}
+    history: dict[str, tuple[str, int]] = {}
+    with _connect(db_path) as conn:
+        for fp in fps:
+            row = conn.execute(
+                """
+                SELECT MIN(COALESCE(NULLIF(first_seen_at, ''), created_at)) AS earliest,
+                       SUM(COALESCE(seen_count, 1)) AS total_seen
+                FROM jobs WHERE fingerprint = ?
+                """,
+                (fp,),
+            ).fetchone()
+            if row and row["earliest"]:
+                history[fp] = (str(row["earliest"]), int(row["total_seen"] or 1))
+    return history
+
+
+def get_job_for_cv(job_hash: str, db_path: Path = DB_PATH) -> dict[str, Any] | None:
+    init_db(db_path)
+    with _connect(db_path) as conn:
+        row = conn.execute("SELECT * FROM jobs WHERE job_hash = ?", (job_hash,)).fetchone()
+        if not row:
+            return None
+        data = dict(row)
+        try:
+            data["tags"] = json.loads(data.get("raw_tags") or "[]")
+        except json.JSONDecodeError:
+            data["tags"] = []
+        return data
+
+
 def get_unseen_jobs_for_user(
     chat_id: str, jobs: list[JobListing], db_path: Path = DB_PATH
 ) -> list[JobListing]:
-    """Return jobs from the batch that have not yet been sent or dismissed by this user."""
     init_db(db_path)
     cid = str(chat_id)
     with _connect(db_path) as conn:
@@ -421,19 +566,21 @@ def record_user_lead(
 ) -> str:
     j_hash = upsert_job_pool(job, status="active", db_path=db_path)
     now = _utc_now()
+    applied_at = now if status == "applied" else ""
     with _connect(db_path) as conn:
         conn.execute(
             """
             INSERT INTO user_leads(
                 chat_id, job_hash, status, score, darija_summary,
-                custom_pitch, telegram_message_id, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                custom_pitch, telegram_message_id, applied_at, followup_sent, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
             ON CONFLICT(chat_id, job_hash) DO UPDATE SET
                 status = excluded.status,
                 score = excluded.score,
                 darija_summary = excluded.darija_summary,
                 custom_pitch = excluded.custom_pitch,
                 telegram_message_id = COALESCE(excluded.telegram_message_id, user_leads.telegram_message_id),
+                applied_at = CASE WHEN excluded.status = 'applied' AND COALESCE(user_leads.applied_at, '') = '' THEN excluded.applied_at ELSE user_leads.applied_at END,
                 updated_at = excluded.updated_at
             """,
             (
@@ -444,6 +591,7 @@ def record_user_lead(
                 str(analysis.get("darija_summary") or ""),
                 str(analysis.get("custom_pitch") or ""),
                 telegram_message_id,
+                applied_at,
                 now,
             ),
         )
@@ -454,15 +602,27 @@ def record_user_lead(
 def update_user_lead_status(
     chat_id: str, job_hash: str, status: str, db_path: Path = DB_PATH
 ) -> dict[str, Any] | None:
-    """Update status ('applied', 'saved', 'skipped') and return joined lead + job data."""
+    """Update lead status ('applied', 'saved', 'skipped') and set applied_at when applied."""
     init_db(db_path)
     cid = str(chat_id)
     now = _utc_now()
     with _connect(db_path) as conn:
-        conn.execute(
-            "UPDATE user_leads SET status = ?, updated_at = ? WHERE chat_id = ? AND job_hash = ?",
-            (status, now, cid, job_hash),
-        )
+        if status == "applied":
+            conn.execute(
+                """
+                UPDATE user_leads
+                SET status = ?,
+                    applied_at = CASE WHEN COALESCE(applied_at, '') = '' THEN ? ELSE applied_at END,
+                    updated_at = ?
+                WHERE chat_id = ? AND job_hash = ?
+                """,
+                (status, now, now, cid, job_hash),
+            )
+        else:
+            conn.execute(
+                "UPDATE user_leads SET status = ?, updated_at = ? WHERE chat_id = ? AND job_hash = ?",
+                (status, now, cid, job_hash),
+            )
         conn.commit()
         row = conn.execute(
             """
@@ -475,6 +635,48 @@ def update_user_lead_status(
             (cid, job_hash),
         ).fetchone()
         return dict(row) if row else None
+
+
+def get_due_followups(
+    chat_id: str | None = None,
+    days: int = 4,
+    now: datetime | None = None,
+    db_path: Path = DB_PATH,
+) -> list[dict[str, Any]]:
+    """Return applied leads older than `days` where followup_sent == 0."""
+    init_db(db_path)
+    ref = now or datetime.now(timezone.utc)
+    cutoff = (ref - timedelta(days=days)).isoformat()
+    with _connect(db_path) as conn:
+        query = """
+            SELECT ul.*, j.source, j.title, j.url, j.apply_url, j.company,
+                   j.contact_method, j.contact_value, j.budget,
+                   u.full_name, u.portfolio_url
+            FROM user_leads ul
+            JOIN jobs j ON j.job_hash = ul.job_hash
+            LEFT JOIN users u ON u.chat_id = ul.chat_id
+            WHERE ul.status = 'applied'
+              AND COALESCE(ul.followup_sent, 0) = 0
+              AND COALESCE(ul.applied_at, '') != ''
+              AND ul.applied_at <= ?
+        """
+        params: list[Any] = [cutoff]
+        if chat_id:
+            query += " AND ul.chat_id = ?"
+            params.append(str(chat_id))
+        query += " ORDER BY ul.applied_at ASC LIMIT 15"
+        rows = conn.execute(query, params).fetchall()
+        return [dict(r) for r in rows]
+
+
+def mark_followup_sent(chat_id: str, job_hash: str, db_path: Path = DB_PATH) -> None:
+    init_db(db_path)
+    with _connect(db_path) as conn:
+        conn.execute(
+            "UPDATE user_leads SET followup_sent = 1, updated_at = ? WHERE chat_id = ? AND job_hash = ?",
+            (_utc_now(), str(chat_id), job_hash),
+        )
+        conn.commit()
 
 
 def get_saved_leads(
@@ -511,7 +713,6 @@ def increment_metric(key: str, amount: int = 1, db_path: Path = DB_PATH) -> None
 
 
 def get_stats(chat_id: str | None = None, db_path: Path = DB_PATH) -> dict[str, int]:
-    """Return global radar stats plus per-user applied/saved/skipped counts."""
     init_db(db_path)
     with _connect(db_path) as conn:
         metrics = {
@@ -537,6 +738,7 @@ def get_stats(chat_id: str | None = None, db_path: Path = DB_PATH) -> dict[str, 
         "paywalls_filtered": metrics.get("paywalls_filtered", 0),
         "non_dev_filtered": metrics.get("non_dev_filtered", 0),
         "leads_sent": metrics.get("leads_sent", 0),
+        "ghost_flagged": metrics.get("ghost_flagged", 0),
         "applied_count": by_status.get("applied", 0),
         "saved_count": by_status.get("saved", 0),
         "skipped_count": by_status.get("skipped", 0),
@@ -547,7 +749,6 @@ def get_stats(chat_id: str | None = None, db_path: Path = DB_PATH) -> dict[str, 
 
 
 def sync_seen_json(db_path: Path = DB_PATH, json_path: Path = SEEN_JOBS_PATH) -> None:
-    """Keep legacy data/seen_jobs.json synced with latest job IDs for GitHub Actions."""
     init_db(db_path)
     with _connect(db_path) as conn:
         rows = conn.execute(

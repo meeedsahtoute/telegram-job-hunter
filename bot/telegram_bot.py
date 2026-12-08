@@ -18,19 +18,25 @@ from config import (
     REQUEST_TIMEOUT,
     SKILL_OPTIONS,
 )
+from core.cv_generator import generate_tailored_cv_pdf, inspect_cv_adaptation
 from core.db import (
     compute_job_hash,
+    get_due_followups,
+    get_job_for_cv,
     get_or_create_user,
+    get_pool_ghost_history,
     get_saved_leads,
     get_stats,
     get_unseen_jobs_for_user,
     increment_metric,
     init_db,
     list_alert_users,
+    mark_followup_sent,
     record_user_lead,
     set_user_min_score,
     set_user_mode,
     set_user_portfolio,
+    set_user_profile,
     sync_seen_json,
     toggle_user_alerts,
     toggle_user_skill,
@@ -57,8 +63,8 @@ def _clean_subject(title: str) -> str:
     return re.sub(r"^\s*\[[^\]]+\]\s*", "", title or "Job Inquiry").strip()[:90]
 
 
-def _gmail_compose_url(email: str, title: str) -> str:
-    subject = f"Application: {_clean_subject(title)}"
+def _gmail_compose_url(email: str, title: str, subject_prefix: str = "Application") -> str:
+    subject = f"{subject_prefix}: {_clean_subject(title)}"
     return (
         f"https://mail.google.com/mail/?view=cm&fs=1"
         f"&to={quote_plus(email)}&su={quote_plus(subject)}"
@@ -79,7 +85,8 @@ def _contact_badge(contact_method: str) -> str:
         "reddit_dm": "🟢 Reddit DM",
         "github_issue": "💰 Paid Bounty (GitHub)",
         "algora_bounty": "💰 Paid Bounty (Algora)",
-        "direct_ats": "🟢 Free Direct ATS",
+        "direct_ats": "🟢 Direct ATS (Free)",
+        "Direct ATS (Free)": "🟢 Direct ATS (Free)",
     }.get(contact_method, "🟢 Free Direct Apply")
 
 
@@ -88,7 +95,7 @@ def format_lead_message(
     analysis: dict[str, Any],
     status_label: str | None = None,
 ) -> str:
-    """Format an HTML lead card with score, freshness, Darija summary, and copyable pitch."""
+    """Format an HTML lead card with score, freshness, ghost warning, Darija & copyable pitch."""
     score = int(analysis.get("match_score", 0))
     freshness = html.escape(str(analysis.get("freshness_label") or "Recent"))
     source = html.escape(str(job.get("source") or "Unknown"))
@@ -104,7 +111,7 @@ def format_lead_message(
         analysis.get("extracted_email") or job.get("extracted_email") or ""
     ).strip()
     darija = html.escape(_truncate(str(analysis.get("darija_summary") or ""), 450))
-    pitch = html.escape(_truncate(str(analysis.get("custom_pitch") or ""), 1200))
+    pitch = html.escape(_truncate(str(analysis.get("custom_pitch") or ""), 1150))
 
     banner = {
         "applied": "✅ <b>STATUS: APPLIED</b>\n",
@@ -115,8 +122,11 @@ def format_lead_message(
     lines = [
         banner + f"<b>{html.escape(_score_badge(score))}</b> | ⚡ <code>{freshness}</code> | <code>{source}</code>",
         f"{contact_label}",
-        f"<b>{title}</b>",
     ]
+    if analysis.get("ghost_risk"):
+        reason = html.escape(str(analysis.get("ghost_reason") or "Stale / Reposted"))
+        lines.append(f"👻 <b>Ghost Risk:</b> <i>{reason}</i>")
+    lines.append(f"<b>{title}</b>")
     if budget and budget != "Not specified":
         lines.append(f"💰 <b>Budget:</b> {budget}")
     if email:
@@ -166,6 +176,8 @@ def build_lead_keyboard(
         row1.append({"text": "💬 DM on Reddit", "url": apply_url})
     elif contact_method in ("github_issue", "algora_bounty") and apply_url.startswith("http"):
         row1.append({"text": "💰 Paid Bounty", "url": apply_url})
+    elif contact_method in ("direct_ats", "Direct ATS (Free)") and apply_url.startswith("http"):
+        row1.append({"text": "🔗 Direct ATS (Free)", "url": apply_url})
     elif apply_url.startswith("http"):
         row1.append({"text": "🔗 Direct Apply Free", "url": apply_url})
 
@@ -175,13 +187,16 @@ def build_lead_keyboard(
         row1.append({"text": "🔗 Open Post", "url": listing_url})
 
     row2 = [
-        {
-            "text": "✅ Applied ✓" if status == "applied" else "✅ Applied",
-            "callback_data": f"status:applied:{job_hash}",
-        },
+        {"text": "📄 Tailored CV", "callback_data": f"cv:{job_hash}"},
         {
             "text": "⭐ Saved ✓" if status == "saved" else "⭐ Save",
             "callback_data": f"status:saved:{job_hash}",
+        },
+    ]
+    row3 = [
+        {
+            "text": "✅ Applied ✓" if status == "applied" else "✅ Applied",
+            "callback_data": f"status:applied:{job_hash}",
         },
         {
             "text": "❌ Skipped" if status == "skipped" else "❌ Skip",
@@ -192,7 +207,7 @@ def build_lead_keyboard(
     keyboard: list[list[dict[str, str]]] = []
     if row1:
         keyboard.append(row1)
-    keyboard.append(row2)
+    keyboard.extend([row2, row3])
     return {"inline_keyboard": keyboard}
 
 
@@ -213,7 +228,7 @@ def format_start_dashboard(user: dict[str, Any]) -> str:
         f"🎯 <b>Min Score:</b> <b>{int(user.get('min_score', 65))}/100</b> | 🔔 <b>Auto-Alerts:</b> {alerts_str}\n"
         f"🌐 <b>Portfolio:</b> <code>{portfolio}</code>\n\n"
         "<b>Tap your skills &amp; mode below, then press 🚀 Start Hunting Now:</b>\n"
-        "<i>Commands:</i> /scan • /fresh • /direct • /bounties • /saved • /settings • /stats"
+        "<i>Commands:</i> /scan • /fresh • /direct • /bounties • /saved • /followups • /settings • /stats"
     )
 
 
@@ -265,8 +280,9 @@ def format_settings_message(user: dict[str, Any]) -> str:
         f"🔔 <b>Periodic Auto-Alerts:</b> {alerts_str}\n"
         f"🎯 <b>Minimum Match Score:</b> <b>{int(user.get('min_score', 65))}/100</b>\n"
         f"🌐 <b>Pitch Portfolio Link:</b> <code>{portfolio}</code>\n\n"
-        "To update your portfolio URL inside custom pitches, send:\n"
-        "<code>/setportfolio https://your-portfolio.dev</code>"
+        "Update your CV/Pitch profile anytime:\n"
+        "<code>/setportfolio https://your-portfolio.dev</code>\n"
+        "<code>/setprofile Name | Email | Portfolio | GitHub</code>"
     )
 
 
@@ -352,6 +368,113 @@ async def send_telegram_message(
     return None
 
 
+async def send_telegram_document(
+    client: httpx.AsyncClient,
+    token: str,
+    chat_id: str,
+    filename: str,
+    pdf_bytes: bytes,
+    caption: str = "",
+) -> int | None:
+    """Upload an in-memory tailored PDF resume directly to Telegram via sendDocument."""
+    url = TELEGRAM_API_BASE.format(token=token, method="sendDocument")
+    data: dict[str, Any] = {"chat_id": chat_id}
+    if caption:
+        data["caption"] = caption[:1024]
+        data["parse_mode"] = "HTML"
+    files = {"document": (filename, pdf_bytes, "application/pdf")}
+    try:
+        resp = await client.post(url, data=data, files=files, timeout=30.0)
+        res = resp.json()
+        if not resp.is_success or not res.get("ok"):
+            print(f"[ERROR] Telegram sendDocument failed ({resp.status_code}): {resp.text[:250]}")
+            return None
+        if isinstance(res.get("result"), dict):
+            return res["result"].get("message_id")
+    except Exception as exc:
+        print(f"[WARN] Telegram sendDocument error: {exc}")
+    return None
+
+
+def format_followup_message(row: dict[str, Any]) -> str:
+    """Format a 4-day CRM follow-up reminder with a ready-to-copy 2-sentence follow-up email."""
+    title = html.escape(_truncate(str(row.get("title") or "Role"), 120))
+    source = html.escape(str(row.get("source") or ""))
+    company = str(row.get("company") or "").strip()
+    recipient = f"{company} team" if company else "there"
+    name = str(row.get("full_name") or "Mohammed Assahtout").strip()
+    portfolio = str(row.get("portfolio_url") or PORTFOLIO_URL).strip()
+    clean_title = _clean_subject(str(row.get("title") or "your open role"))
+
+    followup_text = (
+        f"Hi {recipient}, following up on my application for {clean_title} sent a few days ago — "
+        f"I'd still love to contribute and you can review my work at {portfolio}. "
+        f"Let me know if you'd like to schedule a quick chat. Best, {name}"
+    )
+    return (
+        "⏰ <b>4-Day Follow-Up Reminder</b>\n"
+        f"You marked this lead as Applied 4+ days ago (<code>{source}</code>):\n"
+        f"<b>{title}</b>\n\n"
+        "📋 <b>Quick Follow-Up Message (tap to copy):</b>\n"
+        f"<pre>{html.escape(followup_text)}</pre>"
+    )
+
+
+def build_followup_keyboard(row: dict[str, Any]) -> dict[str, Any]:
+    buttons: list[dict[str, str]] = []
+    contact_method = str(row.get("contact_method") or "")
+    contact_value = str(row.get("contact_value") or "").strip()
+    if contact_method == "email" and "@" in contact_value:
+        buttons.append(
+            {
+                "text": "✉️ Send Follow-Up (Gmail)",
+                "url": _gmail_compose_url(
+                    contact_value, str(row.get("title") or "Application"), subject_prefix="Follow-up"
+                ),
+            }
+        )
+    open_url = str(row.get("url") or row.get("apply_url") or "")
+    if open_url.startswith("http"):
+        buttons.append({"text": "🔗 Open Post", "url": open_url})
+    return {"inline_keyboard": [buttons]} if buttons else {"inline_keyboard": []}
+
+
+async def process_due_followups(
+    client: httpx.AsyncClient | None = None,
+    token: str = "",
+    chat_id: str | None = None,
+    days: int = 4,
+) -> int:
+    """Send due 4-day follow-up CRM reminders and mark followup_sent = 1."""
+    due = get_due_followups(chat_id=chat_id, days=days)
+    if not due or not token:
+        return 0
+
+    sent = 0
+    owns_client = client is None
+    if client is None:
+        client = httpx.AsyncClient(timeout=REQUEST_TIMEOUT)
+    try:
+        for row in due:
+            cid = str(row["chat_id"])
+            j_hash = str(row["job_hash"])
+            msg_id = await send_telegram_message(
+                client,
+                token,
+                cid,
+                format_followup_message(row),
+                build_followup_keyboard(row),
+            )
+            if msg_id is not None:
+                mark_followup_sent(cid, j_hash)
+                sent += 1
+                await asyncio.sleep(0.35)
+    finally:
+        if owns_client:
+            await client.aclose()
+    return sent
+
+
 async def _register_bot_commands(client: httpx.AsyncClient, token: str) -> None:
     await tg_api(
         client,
@@ -360,11 +483,13 @@ async def _register_bot_commands(client: httpx.AsyncClient, token: str) -> None:
         {
             "commands": [
                 {"command": "start", "description": "Onboarding wizard: skills, mode & launch"},
-                {"command": "scan", "description": "Live scan across 10+ free job sources"},
+                {"command": "scan", "description": "Live scan across ATS, LinkedIn & 10+ free feeds"},
                 {"command": "fresh", "description": "First-mover leads posted in last 6 hours"},
                 {"command": "direct", "description": "Direct client emails & Reddit DMs only"},
                 {"command": "bounties", "description": "Live paid open-source bounties"},
                 {"command": "saved", "description": "View your bookmarked opportunities"},
+                {"command": "followups", "description": "Check 4-day applied leads needing follow-up"},
+                {"command": "setprofile", "description": "Set CV profile: Name | Email | Portfolio | GitHub"},
                 {"command": "settings", "description": "Configure alerts, min score & portfolio"},
                 {"command": "stats", "description": "Personal & global sniper radar stats"},
             ]
@@ -380,9 +505,12 @@ async def run_scan_cycle(
     direct_only: bool = False,
     notify: bool = True,
 ) -> dict[str, Any]:
-    """Fetch 10+ free sources -> filter + Deep Link X-Ray -> LocalBrain score per user -> Telegram."""
+    """Fetch 12+ free sources -> filter + Deep Link X-Ray -> LocalBrain + Ghost score -> Telegram."""
     init_db()
-    all_jobs: list[JobListing] = await fetch_all_sources(bounties_only=bounties_only)
+    all_jobs: list[JobListing] = await fetch_all_sources(
+        bounties_only=bounties_only,
+        fresh_only=fresh_only,
+    )
     increment_metric("total_scanned", len(all_jobs))
 
     kept, rejected, fstats = await filter_candidates(
@@ -395,6 +523,7 @@ async def run_scan_cycle(
     increment_metric(
         "non_dev_filtered", fstats.role_blacklisted + fstats.geo_locked + fstats.off_stack
     )
+    ghost_history = get_pool_ghost_history(kept)
 
     if target_chat_id:
         users = [get_or_create_user(target_chat_id)]
@@ -416,14 +545,19 @@ async def run_scan_cycle(
             if not unseen:
                 continue
 
-            effective_bounties = bounties_only or (user.get("mode") == "bounties" and not fresh_only and not direct_only)
-            effective_direct = direct_only or (user.get("mode") == "direct" and not bounties_only)
+            effective_bounties = bounties_only or (
+                user.get("mode") == "bounties" and not fresh_only and not direct_only
+            )
+            effective_direct = direct_only or (
+                user.get("mode") == "direct" and not bounties_only
+            )
 
             ranked = rank_and_analyze_jobs(
                 unseen,
                 user_skills=user.get("skills"),
                 portfolio_url=str(user.get("portfolio_url") or PORTFOLIO_URL),
                 min_score=int(user.get("min_score") or 65),
+                ghost_history=ghost_history,
             )
             evaluated_count = max(evaluated_count, len(ranked))
 
@@ -432,11 +566,20 @@ async def run_scan_cycle(
                 job: JobListing = item["job"]
                 analysis: dict[str, Any] = item["analysis"]
 
+                if analysis.get("ghost_risk"):
+                    increment_metric("ghost_flagged", 1)
+
                 if not analysis.get("should_alert", False):
                     continue
-                if effective_bounties and analysis.get("contact_method") not in ("github_issue", "algora_bounty"):
+                if effective_bounties and analysis.get("contact_method") not in (
+                    "github_issue",
+                    "algora_bounty",
+                ):
                     continue
-                if effective_direct and analysis.get("contact_method") not in ("email", "reddit_dm"):
+                if effective_direct and analysis.get("contact_method") not in (
+                    "email",
+                    "reddit_dm",
+                ):
                     continue
                 if fresh_only:
                     age_h = analysis.get("age_hours")
@@ -474,6 +617,9 @@ async def run_scan_cycle(
                 )
                 if user_sent >= MAX_LEADS_PER_SCAN:
                     break
+
+        if notify and token:
+            await process_due_followups(client=client, token=token, chat_id=target_chat_id)
 
     sync_seen_json()
     return {
@@ -571,6 +717,38 @@ async def _handle_command(
             chat_id,
             f"✅ Portfolio updated to <code>{html.escape(updated['portfolio_url'])}</code>!",
         )
+    elif cmd == "/setprofile":
+        fields = [p.strip() for p in arg.split("|")]
+        if len(fields) < 2:
+            await send_telegram_message(
+                client,
+                token,
+                chat_id,
+                "⚠️ Usage:\n<code>/setprofile Full Name | email@example.com | https://portfolio.dev | https://github.com/user</code>",
+            )
+            return
+        updated = set_user_profile(
+            chat_id,
+            full_name=fields[0] if len(fields) > 0 else "",
+            email=fields[1] if len(fields) > 1 else "",
+            portfolio_url=fields[2] if len(fields) > 2 else "",
+            github_url=fields[3] if len(fields) > 3 else "",
+        )
+        await send_telegram_message(
+            client,
+            token,
+            chat_id,
+            f"✅ CV & Pitch profile updated for <b>{html.escape(updated['full_name'])}</b> (<code>{html.escape(updated['email'])}</code>)!",
+        )
+    elif cmd == "/followups":
+        sent_cnt = await process_due_followups(client=client, token=token, chat_id=chat_id, days=4)
+        if sent_cnt == 0:
+            await send_telegram_message(
+                client,
+                token,
+                chat_id,
+                "✨ No 4-day applied leads currently need a follow-up.",
+            )
     elif cmd == "/saved":
         await _send_saved_list(client, token, chat_id)
     elif cmd == "/stats":
@@ -696,6 +874,41 @@ async def _handle_callback(
             )
         return
 
+    if data.startswith("cv:"):
+        job_hash = data.split(":", 1)[1]
+        job_row = get_job_for_cv(job_hash)
+        if not job_row:
+            await tg_api(
+                client,
+                token,
+                "answerCallbackQuery",
+                {"callback_query_id": cb_id, "text": "Lead details not found."},
+            )
+            return
+        await tg_api(
+            client,
+            token,
+            "answerCallbackQuery",
+            {"callback_query_id": cb_id, "text": "Generating tailored 1-page ATS CV..."},
+        )
+        user = get_or_create_user(chat_id, username=username, first_name=first_name)
+        plan = inspect_cv_adaptation(job_row, user)
+        pdf_bytes = generate_tailored_cv_pdf(job_row, user)
+        safe_name = re.sub(r"[^A-Za-z0-9]+", "_", user.get("full_name") or "Resume").strip("_")
+        company_or_role = str(job_row.get("company") or job_row.get("title") or "Role")[:28]
+        safe_role = re.sub(r"[^A-Za-z0-9]+", "_", company_or_role).strip("_") or "Role"
+        filename = f"{safe_name}_CV_{safe_role}.pdf"
+        matched_str = ", ".join(plan["matched_skills"]) or "Core Stack"
+        top_proj = plan["ordered_projects"][0]["name"].split(" - ", 1)[0]
+        caption = (
+            f"📄 <b>Tailored CV Ready</b>\n"
+            f"• Focus: <code>{html.escape(plan['headline'])}</code>\n"
+            f"• Prioritized Skills: <code>{html.escape(matched_str)}</code>\n"
+            f"• Top Project: <b>{html.escape(top_proj)}</b>"
+        )
+        await send_telegram_document(client, token, chat_id, filename, pdf_bytes, caption)
+        return
+
     if data.startswith("status:"):
         _, new_status, job_hash = data.split(":", 2)
         if new_status not in ("applied", "saved", "skipped"):
@@ -780,10 +993,22 @@ async def run_polling_bot() -> None:
             except Exception as exc:
                 print(f"[WARN] Periodic scan error: {exc}")
 
+    async def periodic_followups() -> None:
+        while True:
+            await asyncio.sleep(6 * 3600)
+            try:
+                async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as f_client:
+                    sent = await process_due_followups(client=f_client, token=token, days=4)
+                if sent:
+                    print(f"[FOLLOWUPS] Sent {sent} reminder(s).")
+            except Exception as exc:
+                print(f"[WARN] Periodic follow-up error: {exc}")
+
     async with httpx.AsyncClient(timeout=40.0) as client:
         await _register_bot_commands(client, token)
         print("[BOT] Multi-User Telegram Sniper online (zero external API keys).")
         bg_task = asyncio.create_task(periodic_scanner())
+        followup_task = asyncio.create_task(periodic_followups())
         offset = 0
 
         try:
@@ -825,6 +1050,7 @@ async def run_polling_bot() -> None:
                         )
         finally:
             bg_task.cancel()
+            followup_task.cancel()
 
 
 async def send_test_dashboard() -> bool:

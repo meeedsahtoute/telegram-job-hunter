@@ -9,6 +9,7 @@ import time
 from collections import Counter
 
 from bot.telegram_bot import run_polling_bot, run_scan_cycle, send_test_dashboard
+from core.db import get_pool_ghost_history
 from core.filters import filter_candidates
 from core.local_brain import rank_and_analyze_jobs
 from sources import JobListing, fetch_all_sources
@@ -105,7 +106,8 @@ async def _run_dry_run() -> int:
         print("[DRY RUN] No candidates survived the anti-paywall & relevance filters.")
         return 0
 
-    evaluated = rank_and_analyze_jobs(kept)
+    ghost_history = get_pool_ghost_history(kept)
+    evaluated = rank_and_analyze_jobs(kept, ghost_history=ghost_history)
     verified = [item for item in evaluated if item["analysis"].get("should_alert", False)]
     shown = _pick_diverse_verified(evaluated, limit=5)
 
@@ -117,8 +119,9 @@ async def _run_dry_run() -> int:
     for idx, item in enumerate(shown, start=1):
         job: JobListing = item["job"]
         ev = item["analysis"]
+        ghost_tag = f" | GHOST RISK: {ev['ghost_reason']}" if ev.get("ghost_risk") else ""
         print(
-            f"=== Lead #{idx} | Score: {ev['match_score']}/100 | Freshness: {ev['freshness_label']} | Type: {ev['job_type']} ==="
+            f"=== Lead #{idx} | Score: {ev['match_score']}/100 | Freshness: {ev['freshness_label']} | Type: {ev['job_type']}{ghost_tag} ==="
         )
         print(f"Source        : {job.source}")
         print(f"Title         : {job.title}")

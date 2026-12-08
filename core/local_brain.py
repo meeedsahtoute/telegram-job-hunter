@@ -128,6 +128,41 @@ TASK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("MVP / Web App", re.compile(r"\b(mvp|saas|web\s*app|next\.?js|react|full[\s-]?stack|portal)\b", re.IGNORECASE)),
 )
 
+EVERGREEN_SPAM_RE = re.compile(
+    r"\b("
+    r"evergreen\s+requisition|always\s+accepting\s+applications|"
+    r"talent\s+pool|future\s+opportunities|ongoing\s+pipeline|"
+    r"general\s+interest\s+application"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def detect_ghost_risk(
+    job: JobListing,
+    age_hours: float | None,
+    pool_meta: tuple[str, int] | None = None,
+    now: datetime | None = None,
+) -> tuple[bool, str]:
+    """Flag stale (>21d), reposted (14d+), or evergreen talent-pool listings."""
+    if age_hours is not None and age_hours > 21 * 24:
+        return True, "Posted >21d ago"
+
+    combined = f"{job.title}\n{job.description[:1500]}"
+    if EVERGREEN_SPAM_RE.search(combined):
+        return True, "Evergreen talent pool"
+
+    if pool_meta:
+        earliest_iso, seen_count = pool_meta
+        earliest_dt = parse_published_datetime(earliest_iso)
+        if earliest_dt and seen_count >= 2:
+            ref = now or datetime.now(timezone.utc)
+            span_days = (ref - earliest_dt.astimezone(timezone.utc)).total_seconds() / 86400.0
+            if span_days >= 14.0:
+                return True, f"Reposted over {int(span_days)}d (seen {seen_count}x)"
+
+    return False, ""
+
 
 def parse_published_datetime(published: str | None) -> datetime | None:
     """Parse ISO-8601, RFC-2822 RSS, or UNIX epoch strings into UTC datetime."""
@@ -320,6 +355,7 @@ def _build_darija_summary(
         "github_issue": "Bounty mobachir f GitHub",
         "algora_bounty": "Bounty mobachir f Algora",
         "direct_ats": "Apply mobachir f ATS (bla paywall)",
+        "Direct ATS (Free)": "Apply mobachir f ATS (bla paywall)",
     }.get(contact_method, "Apply mobachir (100% free)")
 
     budget_text = f"Budget: {budget}" if budget != "Not specified" else "Budget ma mdkourch"
@@ -335,12 +371,13 @@ def score_and_analyze_job(
     min_score: int = MIN_MATCH_SCORE,
     allow_non_dev: bool = False,
     now: datetime | None = None,
+    pool_meta: tuple[str, int] | None = None,
 ) -> dict[str, Any]:
     """
     Evaluate a JobListing locally with zero external API keys.
 
     Returns a rich dict containing match_score, should_alert, contact_method,
-    freshness_label, job_type, task_category, darija_summary, custom_pitch, etc.
+    ghost_risk, freshness_label, job_type, task_category, darija_summary, custom_pitch.
     """
     nuke_reason = check_hard_nuke(job, allow_non_dev=allow_non_dev)
     age_hours, freshness_label, freshness_boost = compute_freshness(job.published, now=now)
@@ -362,6 +399,8 @@ def score_and_analyze_job(
             "matched_skills": [],
             "age_hours": age_hours,
             "freshness_label": freshness_label,
+            "ghost_risk": False,
+            "ghost_reason": "",
             "darija_summary": "",
             "custom_pitch": "",
             "engine": "local-brain",
@@ -399,12 +438,14 @@ def score_and_analyze_job(
     # Direct-contact & ATS boost
     contact_method = "email" if job.extracted_email else job.contact_method
     apply_lower = (job.apply_url or job.url or "").lower()
-    is_free_ats = any(dom in apply_lower for dom in FREE_ATS_DOMAINS)
+    is_free_ats = contact_method in ("direct_ats", "Direct ATS (Free)") or any(
+        dom in apply_lower for dom in FREE_ATS_DOMAINS
+    )
     if contact_method in ("email", "reddit_dm"):
         direct_boost = 20
     elif contact_method in ("github_issue", "algora_bounty") or is_free_ats:
         if is_free_ats and contact_method == "direct_apply":
-            contact_method = "direct_ats"
+            contact_method = "Direct ATS (Free)"
         direct_boost = 10
     else:
         direct_boost = 4
@@ -412,8 +453,18 @@ def score_and_analyze_job(
     base_pts = 28 if matched_labels else 12
     budget_boost = 6 if budget != "Not specified" else 0
     senior_penalty = 15 if SENIOR_PENALTY_RE.search(job.title) else 0
+    ghost_risk, ghost_reason = detect_ghost_risk(job, age_hours, pool_meta=pool_meta, now=now)
+    ghost_penalty = 15 if ghost_risk else 0
 
-    raw_score = base_pts + skill_pts + freshness_boost + direct_boost + budget_boost - senior_penalty
+    raw_score = (
+        base_pts
+        + skill_pts
+        + freshness_boost
+        + direct_boost
+        + budget_boost
+        - senior_penalty
+        - ghost_penalty
+    )
     match_score = max(0, min(99, int(raw_score)))
 
     # Require at least one matched skill or direct client signal so generic unrelated posts stay low
@@ -442,6 +493,8 @@ def score_and_analyze_job(
         "matched_skills": matched_labels[:5],
         "age_hours": age_hours,
         "freshness_label": freshness_label,
+        "ghost_risk": ghost_risk,
+        "ghost_reason": ghost_reason,
         "darija_summary": darija,
         "custom_pitch": pitch,
         "engine": "local-brain",
@@ -454,15 +507,21 @@ def rank_and_analyze_jobs(
     portfolio_url: str = PORTFOLIO_URL,
     min_score: int = MIN_MATCH_SCORE,
     max_items: int | None = None,
+    ghost_history: dict[str, tuple[str, int]] | None = None,
 ) -> list[dict[str, Any]]:
     """Score all candidate jobs locally and sort by highest score then freshness."""
+    from core.db import compute_job_fingerprint
+
     evaluated: list[dict[str, Any]] = []
     for job in jobs:
+        fp = compute_job_fingerprint(job.author, job.title)
+        pool_meta = ghost_history.get(fp) if ghost_history else None
         analysis = score_and_analyze_job(
             job,
             user_skills=user_skills,
             portfolio_url=portfolio_url,
             min_score=min_score,
+            pool_meta=pool_meta,
         )
         evaluated.append(
             {

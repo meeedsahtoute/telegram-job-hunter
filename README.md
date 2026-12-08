@@ -1,16 +1,14 @@
-# Telegram Job Hunter — Zero-API-Key Direct-Contact Sniper
+# Telegram Job Hunter — GOD-MODE++ (Zero External API Keys)
 
-Autonomous, multi-user Python job intelligence engine and interactive Telegram bot that scans **10+ free job sources concurrently**, eliminates paywalled middleman platforms, runs async **Deep Link X-Ray** redirect/email checks, and scores opportunities locally with **zero external LLM or AI API keys**.
+Autonomous, multi-user Python job intelligence engine and interactive Telegram bot requiring **zero external LLM/AI API keys** and **zero account logins** — only `TELEGRAM_BOT_TOKEN` is required (`TELEGRAM_CHAT_ID` optional for CLI / GitHub Actions).
 
-## Why Zero External API Keys?
-Only `TELEGRAM_BOT_TOKEN` is required (plus optional `TELEGRAM_CHAT_ID` for GitHub Actions / CLI broadcasts). All scoring, entity extraction, freshness weighting, personalized pitch synthesis, and Moroccan Darija summaries execute locally in pure Python (`core/local_brain.py`).
-
-## Architecture
-- `sources/` — Concurrent `asyncio` + `httpx` fetchers across Hacker News (`Who is hiring` + HN Jobs), Reddit (`r/forhire`, `r/freelance_forhire`, `r/hiring`, `r/remotejs`, `r/Jobs4Bitcoins`, `r/laravel`, `r/nextjs` with ETag caching), GitHub & Algora open bounties, Remotive, Himalayas, Jobicy, Arbeitnow, WorkingNomads, RemoteOK, We Work Remotely (Programming + Full-Stack), and Dev.to `#hiring`.
-- `core/local_brain.py` — Weighted skill-cluster scoring (0–100), freshness boost (`+15` `<2h`, `+8` `<12h`), direct-contact boost (`+20` email/Reddit DM, `+10` free ATS/bounty), paywall/role/geo hard-nuke filters, dynamic human pitch generator, and Darija summary builder.
-- `core/xray.py` — Deep Link X-Ray async probe following redirects to nuke hidden paywalls, detect free ATS portals (`greenhouse.io`, `lever.co`, `ashbyhq.com`, `workable.com`), and harvest `mailto:` / founder emails via `beautifulsoup4`.
-- `core/db.py` — Multi-user SQLite database (`users`, `jobs` deduplicated pool, `user_leads`, `metrics`).
-- `bot/telegram_bot.py` — Multi-user interactive `/start` onboarding wizard (skill toggles + mode selector), `/scan`, `/fresh`, `/direct`, `/bounties`, `/saved`, `/settings`, `/setportfolio`, `/stats`, and live `Applied` / `Save` / `Skip` card actions.
+## Core Modules
+- **`sources/ats_sniper.py` (Direct ATS Company Sniper):** Sweeps ~40 verified active remote-friendly companies directly from public Greenhouse, Lever, and Ashby JSON APIs concurrently (`asyncio.Semaphore(10)`, `6s` timeout).
+- **`sources/linkedin_guest.py` (Login-Free LinkedIn Guest Sniper):** Pulls fresh remote developer postings (`f_WT=2`) from LinkedIn's unauthenticated public guest search endpoint via `BeautifulSoup` with rotating headers and graceful `429` handling.
+- **`sources/` (10+ Concurrent Feeds):** Hacker News (`Who is hiring` + startup posts), Reddit RSS feeds, GitHub & Algora open bounties, Remotive, Himalayas, Jobicy, Arbeitnow, WorkingNomads, RemoteOK, We Work Remotely, and Dev.to `#hiring`.
+- **`core/cv_generator.py` (1-Click Local PDF CV Generator):** Pure-Python `fpdf2` generator producing single-page ATS resumes dynamically tailored to each job's detected skills and project relevance (**Telegram Job Hunter**, **M-Assahtout-TV**, **Joepify / Portfolio**), delivered directly in Telegram via `📄 Tailored CV`.
+- **`core/local_brain.py` & `core/xray.py`:** Local weighted skill scoring (`0–99`), freshness boosts, Deep Link X-Ray (redirect paywall killer, ATS detection, email harvesting), dynamic human pitches, Moroccan Darija summaries, and **Ghost Job Detector** (`>21d` stale, `14d+` repost fingerprints, evergreen talent pools).
+- **`core/db.py` & `bot/telegram_bot.py`:** Multi-user SQLite database (`users`, `jobs` pool, `user_leads` CRM) supporting `/start`, `/scan`, `/fresh`, `/direct`, `/bounties`, `/saved`, `/followups` (automatic 4-day follow-up reminders), `/setprofile`, `/settings`, and `/stats`.
 
 ## Quick Start
 ```powershell

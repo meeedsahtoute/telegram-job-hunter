@@ -37,10 +37,20 @@ REDDIT_USER_AGENT = (
 )
 
 PORTFOLIO_URL = (
-    os.getenv("PORTFOLIO_URL", "https://mohammeddev.vercel.app").strip()
-    or "https://mohammeddev.vercel.app"
+    os.getenv("PORTFOLIO_URL", "https://mohammed-ast-dev.vercel.app").strip()
+    or "https://mohammed-ast-dev.vercel.app"
 )
 GITHUB_URL = "https://github.com/meeedsahtoute"
+ATS_TIMEOUT = 6.0
+
+OWNER_PROFILE = {
+    "full_name": "Mohammed Assahtout",
+    "location": "Nador, Morocco (Remote / Worldwide)",
+    "email": "meeedsahtoute@gmail.com",
+    "portfolio_url": "https://mohammed-ast-dev.vercel.app",
+    "github_url": "https://github.com/meeedsahtoute",
+    "linkedin_url": "https://linkedin.com/in/mohammedassahtout",
+}
 
 
 def _int_env(name: str, default: int) -> int:
