@@ -1,4 +1,4 @@
-"""Async multi-source job fetchers package."""
+"""Async multi-source zero-API-key job fetchers package."""
 
 from __future__ import annotations
 
@@ -15,8 +15,8 @@ from sources.remote_apis import fetch_remote_api_jobs
 
 
 async def fetch_all_sources(bounties_only: bool = False) -> list[JobListing]:
-    """Fetch jobs across all configured free direct-contact sources concurrently."""
-    limits = httpx.Limits(max_keepalive_connections=10, max_connections=20)
+    """Fetch jobs concurrently across all 10+ zero-API-key free sources."""
+    limits = httpx.Limits(max_keepalive_connections=12, max_connections=24)
     async with httpx.AsyncClient(
         follow_redirects=True, timeout=REQUEST_TIMEOUT, limits=limits
     ) as client:
@@ -32,9 +32,16 @@ async def fetch_all_sources(bounties_only: bool = False) -> list[JobListing]:
         )
 
     all_jobs: list[JobListing] = []
+    seen_keys: set[str] = set()
     for res in results:
-        if isinstance(res, list):
-            all_jobs.extend(res)
+        if not isinstance(res, list):
+            continue
+        for job in res:
+            key = (job.url or job.id).rstrip("/").lower()
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            all_jobs.append(job)
     return all_jobs
 
 

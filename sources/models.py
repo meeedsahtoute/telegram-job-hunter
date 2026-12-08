@@ -17,7 +17,7 @@ STANDARD_EMAIL_RE = re.compile(
     r"\b[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,24}\b"
 )
 OBFUSCATED_EMAIL_RE = re.compile(
-    r"\b([a-zA-Z0-9._%+\-]+)\s*(?:\[at\]|\(at\)|\sat\s)\s*"
+    r"\b([a-zA-Z0-9._%+\-]+)\s*(?:\[at\]|\(at\))\s*"
     r"([a-zA-Z0-9.\-]+)\s*(?:\[dot\]|\(dot\)|\.)\s*([a-zA-Z]{2,24})\b",
     re.IGNORECASE,
 )
@@ -38,6 +38,17 @@ IGNORED_EMAIL_DOMAINS = frozenset(
 NON_EMAIL_TLDS = frozenset(
     {
         "use",
+        "you",
+        "our",
+        "can",
+        "will",
+        "now",
+        "all",
+        "new",
+        "get",
+        "set",
+        "run",
+        "try",
         "png",
         "jpg",
         "jpeg",

@@ -1,41 +1,22 @@
-# Telegram Job Hunter — Zero-Paywall Direct-Contact Sniper
+# Telegram Job Hunter — Zero-API-Key Direct-Contact Sniper
 
-Autonomous developer lead sniper that finds **100% free direct-contact** freelance gigs, paid GitHub bounties, Hacker News founder emails, and worldwide remote roles matching Mohammed Assahtout's stack (`Next.js`, `React`, `TypeScript`, `JavaScript`, `Laravel`, `PHP`, `MySQL`, `Python`, `Tailwind CSS`, `Rust`, `Kotlin`, `Android TV`, `WebGL`, `Automation`).
+Autonomous, multi-user Python job intelligence engine and interactive Telegram bot that scans **10+ free job sources concurrently**, eliminates paywalled middleman platforms, runs async **Deep Link X-Ray** redirect/email checks, and scores opportunities locally with **zero external LLM or AI API keys**.
+
+## Why Zero External API Keys?
+Only `TELEGRAM_BOT_TOKEN` is required (plus optional `TELEGRAM_CHAT_ID` for GitHub Actions / CLI broadcasts). All scoring, entity extraction, freshness weighting, personalized pitch synthesis, and Moroccan Darija summaries execute locally in pure Python (`core/local_brain.py`).
 
 ## Architecture
+- `sources/` — Concurrent `asyncio` + `httpx` fetchers across Hacker News (`Who is hiring` + HN Jobs), Reddit (`r/forhire`, `r/freelance_forhire`, `r/hiring`, `r/remotejs`, `r/Jobs4Bitcoins`, `r/laravel`, `r/nextjs` with ETag caching), GitHub & Algora open bounties, Remotive, Himalayas, Jobicy, Arbeitnow, WorkingNomads, RemoteOK, We Work Remotely (Programming + Full-Stack), and Dev.to `#hiring`.
+- `core/local_brain.py` — Weighted skill-cluster scoring (0–100), freshness boost (`+15` `<2h`, `+8` `<12h`), direct-contact boost (`+20` email/Reddit DM, `+10` free ATS/bounty), paywall/role/geo hard-nuke filters, dynamic human pitch generator, and Darija summary builder.
+- `core/xray.py` — Deep Link X-Ray async probe following redirects to nuke hidden paywalls, detect free ATS portals (`greenhouse.io`, `lever.co`, `ashbyhq.com`, `workable.com`), and harvest `mailto:` / founder emails via `beautifulsoup4`.
+- `core/db.py` — Multi-user SQLite database (`users`, `jobs` deduplicated pool, `user_leads`, `metrics`).
+- `bot/telegram_bot.py` — Multi-user interactive `/start` onboarding wizard (skill toggles + mode selector), `/scan`, `/fresh`, `/direct`, `/bounties`, `/saved`, `/settings`, `/setportfolio`, `/stats`, and live `Applied` / `Save` / `Skip` card actions.
 
-- `sources/` — Concurrent async fetchers (`httpx`):
-  - `reddit.py`: `.json` endpoints from `r/forhire`, `r/freelance_forhire`, `r/hiring`, `r/remotejs`, `r/Jobs4Bitcoins`, `r/laravel`, `r/nextjs` (`[Hiring]` client posts only, with direct `reddit.com/message/compose/?to=...` PM links).
-  - `hackernews.py`: Algolia HN API for the latest monthly *"Ask HN: Who is hiring?"* thread, extracting remote developer posts and direct founder/CTO emails.
-  - `github_bounties.py`: GitHub Search API for open paid/bounty issues (`bounty`, `💎 Bounty`, `algora`, `paid`) in `TypeScript`, `JavaScript`, `Python`, `PHP`, `Rust`, `Kotlin`.
-  - `remote_apis.py`: Remotive API, Himalayas API, Jobicy API, Arbeitnow API, and WeWorkRemotely RSS.
-- `core/`:
-  - `filters.py`: Anti-paywall killer (URL/text + redirect probe rejecting Upwork, Freelancer, Fiverr, Toptal, FlexJobs, Bark, Thumbtack, Guru, etc.), hard non-engineering title blacklist, geo-lock filter, and stack matcher.
-  - `db.py`: SQLite persistence (`data/jobs.db`) tracking seen job hashes/URLs, lead statuses (`new`, `applied`, `skipped`, `rejected`), match scores, and scan metrics.
-  - `ai_engine.py`: Structured JSON analyzer via **Gemini**, **Groq**, or **GitHub Models** (with strict local fallback), producing `match_score` (0–100, alert threshold `>= 75`), 2-line Moroccan Darija summary, extracted email, and tailored pitch.
-- `bot/telegram_bot.py`: Interactive Telegram command center (`/start`, `/scan`, `/bounties`, `/stats`) with inline `💬 DM on Reddit` / `✉️ Send Email` / `💎 Open Bounty` / `🔗 Open Listing` / `✅ Applied` / `❌ Skip` buttons.
-
-## Quick Setup (Local)
-
-1. Copy `.env.example` to `.env` and fill in your keys:
-   ```powershell
-   Copy-Item .env.example .env
-   ```
-   Required: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, and at least one free LLM key (`GEMINI_API_KEY` or `GROQ_API_KEY`, or `GITHUB_TOKEN`).
-2. Install dependencies:
-   ```powershell
-   pip install -r requirements.txt
-   ```
-3. Run a live dry-run test (prints 3 verified free direct-contact leads without sending Telegram alerts):
-   ```powershell
-   python main.py --dry-run
-   ```
-4. Start the interactive 24/7 Telegram bot (`/start`, `/scan`, `/bounties`, `/stats` + auto-scan every 30m):
-   ```powershell
-   python main.py --bot
-   ```
-
-## Free 24/7 Cloud Deployment Options
-
-- **Scheduled Alerts Only (GitHub Actions — 100% Free):** `.github/workflows/hunt.yml` runs `python main.py` every 30 minutes. Add `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, and `GEMINI_API_KEY` (or `GROQ_API_KEY`) to GitHub Repository Secrets.
-- **Full Interactive Bot 24/7 (Render / Railway / Koyeb Free Worker):** Deploy as a background worker running `python main.py --bot` with the `.env` variables configured so `/start`, `/scan`, `/bounties`, `/stats`, and `✅ Applied` / `❌ Skip` buttons respond instantly anytime.
+## Quick Start
+```powershell
+copy .env.example .env
+# Fill TELEGRAM_BOT_TOKEN (and optionally TELEGRAM_CHAT_ID)
+pip install -r requirements.txt
+python main.py --dry-run
+python main.py --bot
+```

@@ -1,4 +1,4 @@
-"""Centralized configuration and candidate profile for Zero-Paywall Direct-Contact Sniper."""
+"""Centralized configuration for Zero-API-Key Direct-Contact Job Sniper."""
 
 from __future__ import annotations
 
@@ -17,20 +17,29 @@ DATA_DIR = BASE_DIR / "data"
 SEEN_JOBS_PATH = DATA_DIR / "seen_jobs.json"
 DB_PATH = DATA_DIR / "jobs.db"
 
-MAX_SEEN_IDS = 3000
+MAX_SEEN_IDS = 4000
 MAX_DESCRIPTION_CHARS = 3500
 REQUEST_TIMEOUT = 15.0
 REDIRECT_CHECK_TIMEOUT = 4.0
 
 USER_AGENT = (
-    "Mozilla/5.0 (compatible; DirectJobSniper/2.0; "
-    "+https://github.com/meeedsahtoute/telegram-job-hunter)"
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/132.0.0.0 Safari/537.36"
+)
+ROTATING_USER_AGENTS: tuple[str, ...] = (
+    USER_AGENT,
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0",
 )
 REDDIT_USER_AGENT = (
-    "python:direct-job-sniper:v2.0 (by /u/meeedsahtoute; free-client-reader)"
+    "windows:direct-job-sniper:v3.0 (by /u/meeedsahtoute; open-feed-reader)"
 )
 
-PORTFOLIO_URL = os.getenv("PORTFOLIO_URL", "https://mohammeddev.vercel.app").strip() or "https://mohammeddev.vercel.app"
+PORTFOLIO_URL = (
+    os.getenv("PORTFOLIO_URL", "https://mohammeddev.vercel.app").strip()
+    or "https://mohammeddev.vercel.app"
+)
 GITHUB_URL = "https://github.com/meeedsahtoute"
 
 
@@ -44,32 +53,39 @@ def _int_env(name: str, default: int) -> int:
         return default
 
 
-MIN_MATCH_SCORE = max(0, min(100, _int_env("MIN_MATCH_SCORE", 75)))
+MIN_MATCH_SCORE = max(0, min(100, _int_env("MIN_MATCH_SCORE", 65)))
 BOT_SCAN_INTERVAL_MINUTES = max(5, _int_env("BOT_SCAN_INTERVAL_MINUTES", 30))
 
-# AI Evaluator settings (Gemini -> Groq -> GitHub Models -> strict local fallback)
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
-GEMINI_ENDPOINT_TEMPLATE = (
-    "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-)
+# Selectable skill tracks for multi-user /start onboarding
+SKILL_OPTIONS: list[tuple[str, str]] = [
+    ("nextjs_react", "Next.js / React"),
+    ("laravel_php", "Laravel / PHP"),
+    ("python", "Python"),
+    ("typescript_js", "TypeScript / JS"),
+    ("rust_kotlin", "Rust / Kotlin"),
+    ("mobile_flutter", "Mobile / Flutter"),
+    ("data_ai", "Data / AI"),
+    ("ui_ux", "UI/UX Design"),
+]
 
-GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip() or "llama-3.3-70b-versatile"
-GROQ_ENDPOINT = "https://api.groq.com/openai/v1/chat/completions"
+DEFAULT_USER_SKILLS: list[str] = [
+    "nextjs_react",
+    "laravel_php",
+    "python",
+    "typescript_js",
+    "rust_kotlin",
+]
 
-GITHUB_MODELS_ENDPOINT = "https://models.github.ai/inference/chat/completions"
-GITHUB_MODELS_MODEL = os.getenv("GITHUB_MODELS_MODEL", "openai/gpt-4o-mini").strip() or "openai/gpt-4o-mini"
-
-MAX_AI_EVALUATIONS = _int_env("MAX_AI_EVALUATIONS", 18)
-AI_PACE_SECONDS = 1.0
+MODE_OPTIONS: list[tuple[str, str]] = [
+    ("all", "⚡ All Free Leads"),
+    ("direct", "💬 Direct Email/DM Only"),
+    ("bounties", "💰 Paid Bounties"),
+]
 
 CANDIDATE_PROFILE = {
     "name": "Mohammed Assahtout",
     "portfolio": PORTFOLIO_URL,
     "github": GITHUB_URL,
-    "flagship_project": (
-        "M-Assahtout-TV (cross-platform media & IPTV player engineered in Rust "
-        "with GPUI/libmpv for Windows/Linux and Kotlin with Media3/ExoPlayer for Android TV)"
-    ),
     "core_stack": [
         "Next.js",
         "React",
@@ -83,17 +99,7 @@ CANDIDATE_PROFILE = {
         "Rust",
         "Kotlin",
         "Android TV",
-        "WebGL",
         "Automation",
         "Full-Stack",
-    ],
-    "target_work": [
-        "Freelance web apps & bug fixes",
-        "Next.js / React / TypeScript / Tailwind UI builds",
-        "Laravel / PHP / MySQL backends & portals",
-        "Python automation, bots & API integrations",
-        "Rust / Kotlin / Android TV native & systems engineering",
-        "Paid open-source GitHub bounties",
-        "Worldwide remote junior & mid-level developer roles",
     ],
 }

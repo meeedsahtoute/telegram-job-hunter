@@ -1,4 +1,4 @@
-"""Interactive Telegram Command Center & Lead Notifier (polling + one-shot)."""
+"""Multi-user Interactive Telegram Command Center & Zero-API-Key Sniper Broadcaster."""
 
 from __future__ import annotations
 
@@ -11,60 +11,76 @@ from urllib.parse import quote_plus
 
 import httpx
 
-from config import BOT_SCAN_INTERVAL_MINUTES, MIN_MATCH_SCORE, PORTFOLIO_URL, REQUEST_TIMEOUT
-from core.ai_engine import analyze_jobs
+from config import (
+    BOT_SCAN_INTERVAL_MINUTES,
+    MODE_OPTIONS,
+    PORTFOLIO_URL,
+    REQUEST_TIMEOUT,
+    SKILL_OPTIONS,
+)
 from core.db import (
-    filter_unseen_jobs,
-    get_lead,
+    compute_job_hash,
+    get_or_create_user,
+    get_saved_leads,
     get_stats,
+    get_unseen_jobs_for_user,
     increment_metric,
     init_db,
-    record_filtered,
+    list_alert_users,
+    record_user_lead,
+    set_user_min_score,
+    set_user_mode,
+    set_user_portfolio,
     sync_seen_json,
-    update_lead_status,
-    upsert_lead,
+    toggle_user_alerts,
+    toggle_user_skill,
+    update_user_lead_status,
+    upsert_job_pool,
 )
 from core.filters import FilterStats, filter_candidates
+from core.local_brain import rank_and_analyze_jobs
 from sources import JobListing, fetch_all_sources
 
 TELEGRAM_API_BASE = "https://api.telegram.org/bot{token}/{method}"
-MAX_TELEGRAM_TEXT_LEN = 3950
+MAX_TELEGRAM_TEXT_LEN = 3900
+MAX_LEADS_PER_SCAN = 10
 
 
-def _score_badge(score: int) -> str:
-    if score >= 90:
-        return f"🔥 {score}/100"
-    if score >= 80:
-        return f"⚡ {score}/100"
-    return f"✅ {score}/100"
-
-
-def _contact_badge(contact_method: str) -> str:
-    return {
-        "reddit_dm": "🟢 Free Direct DM",
-        "email": "🟢 Direct Email",
-        "github_issue": "🟢 GitHub Bounty",
-        "direct_apply": "🟢 Free Direct Apply",
-    }.get(contact_method, "🟢 Free Direct")
-
-
-def _truncate(text: str, limit: int) -> str:
-    if len(text) <= limit:
-        return text
-    return text[: max(0, limit - 3)].rstrip() + "..."
+def _truncate(text: str, max_len: int) -> str:
+    clean = (text or "").strip()
+    if len(clean) <= max_len:
+        return clean
+    return clean[: max(0, max_len - 3)].rsplit(" ", 1)[0].rstrip() + "..."
 
 
 def _clean_subject(title: str) -> str:
-    cleaned = re.sub(r"^\s*\[[^\]]+\]\s*", "", title).strip()
-    return (cleaned or "Developer Role / Project")[:90]
+    return re.sub(r"^\s*\[[^\]]+\]\s*", "", title or "Job Inquiry").strip()[:90]
 
 
 def _gmail_compose_url(email: str, title: str) -> str:
-    subject = f"Re: {_clean_subject(title)}"
+    subject = f"Application: {_clean_subject(title)}"
     return (
         f"https://mail.google.com/mail/?view=cm&fs=1"
         f"&to={quote_plus(email)}&su={quote_plus(subject)}"
     )
+
+
+def _score_badge(score: int) -> str:
+    if score >= 88:
+        return f"🔥 {score}/100"
+    if score >= 75:
+        return f"⚡ {score}/100"
+    return f"✨ {score}/100"
+
+
+def _contact_badge(contact_method: str) -> str:
+    return {
+        "email": "🟢 Direct Email",
+        "reddit_dm": "🟢 Reddit DM",
+        "github_issue": "💰 Paid Bounty (GitHub)",
+        "algora_bounty": "💰 Paid Bounty (Algora)",
+        "direct_ats": "🟢 Free Direct ATS",
+    }.get(contact_method, "🟢 Free Direct Apply")
 
 
 def format_lead_message(
@@ -72,98 +88,106 @@ def format_lead_message(
     analysis: dict[str, Any],
     status_label: str | None = None,
 ) -> str:
-    """Format an HTML-escaped lead alert with score, Darija summary, and copyable pitch."""
+    """Format an HTML lead card with score, freshness, Darija summary, and copyable pitch."""
     score = int(analysis.get("match_score", 0))
+    freshness = html.escape(str(analysis.get("freshness_label") or "Recent"))
     source = html.escape(str(job.get("source") or "Unknown"))
-    contact_method = str(analysis.get("contact_method") or job.get("contact_method") or "direct_apply")
-    contact_label = html.escape(_contact_badge(contact_method))
-    title = html.escape(_truncate(str(job.get("title") or "Untitled"), 200))
-    budget = html.escape(_truncate(str(analysis.get("budget") or job.get("budget") or "Not specified"), 100))
-    darija = html.escape(_truncate(str(analysis.get("darija_summary") or ""), 500))
-    pitch = html.escape(_truncate(str(analysis.get("custom_pitch") or ""), 1300))
-    email = str(analysis.get("extracted_email") or job.get("extracted_email") or "").strip()
-
-    status_banner = ""
-    if status_label == "applied":
-        status_banner = "✅ <b>STATUS: APPLIED</b>\n"
-    elif status_label == "skipped":
-        status_banner = "❌ <b>STATUS: SKIPPED</b>\n"
-
-    parts = [
-        status_banner + f"<b>{html.escape(_score_badge(score))}</b> | <code>{source}</code> | {contact_label}",
-        f"<b>{title}</b>",
-        f"💰 <b>Budget:</b> {budget}",
-    ]
-    if email:
-        parts.append(f"✉️ <b>Direct Email:</b> <code>{html.escape(email)}</code>")
-    if darija:
-        parts.extend(["", f"🇲🇦 <b>Darija:</b>\n{darija}"])
-
-    parts.extend(
-        [
-            "",
-            "📋 <b>Tailored Pitch (tap to copy):</b>",
-            f"<pre>{pitch}</pre>",
-        ]
+    contact_method = str(
+        analysis.get("contact_method") or job.get("contact_method") or "direct_apply"
     )
+    contact_label = html.escape(_contact_badge(contact_method))
+    title = html.escape(_truncate(str(job.get("title") or "Untitled"), 190))
+    budget = html.escape(
+        _truncate(str(analysis.get("budget") or job.get("budget") or "Not specified"), 90)
+    )
+    email = str(
+        analysis.get("extracted_email") or job.get("extracted_email") or ""
+    ).strip()
+    darija = html.escape(_truncate(str(analysis.get("darija_summary") or ""), 450))
+    pitch = html.escape(_truncate(str(analysis.get("custom_pitch") or ""), 1200))
 
-    msg = "\n".join(parts)
-    if len(msg) > MAX_TELEGRAM_TEXT_LEN:
+    banner = {
+        "applied": "✅ <b>STATUS: APPLIED</b>\n",
+        "saved": "⭐ <b>STATUS: SAVED</b>\n",
+        "skipped": "❌ <b>STATUS: SKIPPED</b>\n",
+    }.get(status_label or "", "")
+
+    lines = [
+        banner + f"<b>{html.escape(_score_badge(score))}</b> | ⚡ <code>{freshness}</code> | <code>{source}</code>",
+        f"{contact_label}",
+        f"<b>{title}</b>",
+    ]
+    if budget and budget != "Not specified":
+        lines.append(f"💰 <b>Budget:</b> {budget}")
+    if email:
+        lines.append(f"✉️ <b>Direct Email:</b> <code>{html.escape(email)}</code>")
+    if darija:
+        lines.extend(["", f"🇲🇦 <b>Darija:</b>\n{darija}"])
+    if pitch:
+        lines.extend(
+            [
+                "",
+                "📋 <b>Tailored Pitch (tap to copy):</b>",
+                f"<pre>{pitch}</pre>",
+            ]
+        )
+
+    msg = "\n".join(lines)
+    if len(msg) > MAX_TELEGRAM_TEXT_LEN and pitch:
         overflow = len(msg) - MAX_TELEGRAM_TEXT_LEN + 30
         trimmed = html.escape(
-            _truncate(str(analysis.get("custom_pitch") or ""), max(200, 1300 - overflow))
+            _truncate(str(analysis.get("custom_pitch") or ""), max(200, 1200 - overflow))
         )
-        parts[-1] = f"<pre>{trimmed}</pre>"
-        msg = "\n".join(parts)
+        lines[-1] = f"<pre>{trimmed}</pre>"
+        msg = "\n".join(lines)
     return msg
 
 
 def build_lead_keyboard(
-    job_id: str,
+    job_hash: str,
     title: str,
     listing_url: str,
     apply_url: str,
     contact_method: str,
     extracted_email: str | None,
-    status: str = "new",
+    status: str = "sent",
 ) -> dict[str, Any]:
-    """Build inline keyboard with direct contact, listing link, and Applied/Skip buttons."""
+    """Build inline action buttons using valid HTTPS URLs + SQLite status callbacks."""
     row1: list[dict[str, str]] = []
 
-    if contact_method == "reddit_dm" and apply_url.startswith("http"):
-        row1.append({"text": "💬 DM on Reddit", "url": apply_url})
-    elif contact_method == "email" and extracted_email:
+    if contact_method == "email" and extracted_email:
         row1.append(
             {
-                "text": "✉️ Send Email",
+                "text": "✉️ Gmail Compose",
                 "url": _gmail_compose_url(extracted_email, title),
             }
         )
-    elif contact_method == "github_issue" and apply_url.startswith("http"):
-        row1.append({"text": "💎 Open Bounty", "url": apply_url})
+    elif contact_method == "reddit_dm" and apply_url.startswith("http"):
+        row1.append({"text": "💬 DM on Reddit", "url": apply_url})
+    elif contact_method in ("github_issue", "algora_bounty") and apply_url.startswith("http"):
+        row1.append({"text": "💰 Paid Bounty", "url": apply_url})
     elif apply_url.startswith("http"):
-        row1.append({"text": "🔗 Apply Free", "url": apply_url})
+        row1.append({"text": "🔗 Direct Apply Free", "url": apply_url})
 
     if listing_url.startswith("http") and (
         not row1 or row1[0].get("url") != listing_url
     ):
-        row1.append({"text": "🔗 Open Listing", "url": listing_url})
+        row1.append({"text": "🔗 Open Post", "url": listing_url})
 
-    if status == "applied":
-        row2 = [
-            {"text": "✅ Applied (Saved)", "callback_data": f"noop:{job_id}"},
-            {"text": "❌ Mark Skip", "callback_data": f"skip:{job_id}"},
-        ]
-    elif status == "skipped":
-        row2 = [
-            {"text": "✅ Mark Applied", "callback_data": f"applied:{job_id}"},
-            {"text": "❌ Skipped", "callback_data": f"noop:{job_id}"},
-        ]
-    else:
-        row2 = [
-            {"text": "✅ Applied", "callback_data": f"applied:{job_id}"},
-            {"text": "❌ Skip", "callback_data": f"skip:{job_id}"},
-        ]
+    row2 = [
+        {
+            "text": "✅ Applied ✓" if status == "applied" else "✅ Applied",
+            "callback_data": f"status:applied:{job_hash}",
+        },
+        {
+            "text": "⭐ Saved ✓" if status == "saved" else "⭐ Save",
+            "callback_data": f"status:saved:{job_hash}",
+        },
+        {
+            "text": "❌ Skipped" if status == "skipped" else "❌ Skip",
+            "callback_data": f"status:skipped:{job_hash}",
+        },
+    ]
 
     keyboard: list[list[dict[str, str]]] = []
     if row1:
@@ -172,49 +196,112 @@ def build_lead_keyboard(
     return {"inline_keyboard": keyboard}
 
 
-def _dashboard_keyboard() -> dict[str, Any]:
+def format_start_dashboard(user: dict[str, Any]) -> str:
+    label_map = dict(SKILL_OPTIONS)
+    selected = [label_map.get(k, k) for k in user.get("skills", [])]
+    skills_str = ", ".join(selected) if selected else "All Dev Tracks"
+    mode_map = dict(MODE_OPTIONS)
+    mode_str = mode_map.get(str(user.get("mode", "all")), "⚡ All Free Leads")
+    alerts_str = "ON ✅" if user.get("alerts_enabled", True) else "OFF 🔕"
+    portfolio = html.escape(str(user.get("portfolio_url") or PORTFOLIO_URL))
+
+    return (
+        "🎯 <b>Zero-Paywall Direct-Contact Job Sniper</b>\n"
+        "<i>100% Free Direct Clients, Founder Emails &amp; Paid Bounties — Zero Paywalls, Zero API Keys.</i>\n\n"
+        f"🛠️ <b>Your Stack:</b> <code>{html.escape(skills_str)}</code>\n"
+        f"📡 <b>Scan Mode:</b> {html.escape(mode_str)}\n"
+        f"🎯 <b>Min Score:</b> <b>{int(user.get('min_score', 65))}/100</b> | 🔔 <b>Auto-Alerts:</b> {alerts_str}\n"
+        f"🌐 <b>Portfolio:</b> <code>{portfolio}</code>\n\n"
+        "<b>Tap your skills &amp; mode below, then press 🚀 Start Hunting Now:</b>\n"
+        "<i>Commands:</i> /scan • /fresh • /direct • /bounties • /saved • /settings • /stats"
+    )
+
+
+def build_onboarding_keyboard(user: dict[str, Any]) -> dict[str, Any]:
+    selected_skills = set(user.get("skills") or [])
+    current_mode = str(user.get("mode") or "all")
+
+    rows: list[list[dict[str, str]]] = []
+    # 2 skill toggle buttons per row
+    for i in range(0, len(SKILL_OPTIONS), 2):
+        pair = SKILL_OPTIONS[i : i + 2]
+        rows.append(
+            [
+                {
+                    "text": f"{'✅ ' if key in selected_skills else ''}{label}",
+                    "callback_data": f"skill:{key}",
+                }
+                for key, label in pair
+            ]
+        )
+
+    # Mode selector row
+    rows.append(
+        [
+            {
+                "text": f"{'• ' if current_mode == key else ''}{label}",
+                "callback_data": f"mode:{key}",
+            }
+            for key, label in MODE_OPTIONS
+        ]
+    )
+
+    rows.append([{"text": "🚀 Start Hunting Now", "callback_data": "cmd:scan"}])
+    rows.append(
+        [
+            {"text": "⚙️ Settings", "callback_data": "cmd:settings"},
+            {"text": "📊 Stats", "callback_data": "cmd:stats"},
+            {"text": "⭐ Saved", "callback_data": "cmd:saved"},
+        ]
+    )
+    return {"inline_keyboard": rows}
+
+
+def format_settings_message(user: dict[str, Any]) -> str:
+    alerts_str = "ON ✅" if user.get("alerts_enabled", True) else "OFF 🔕"
+    portfolio = html.escape(str(user.get("portfolio_url") or PORTFOLIO_URL))
+    return (
+        "⚙️ <b>Sniper Settings</b>\n\n"
+        f"🔔 <b>Periodic Auto-Alerts:</b> {alerts_str}\n"
+        f"🎯 <b>Minimum Match Score:</b> <b>{int(user.get('min_score', 65))}/100</b>\n"
+        f"🌐 <b>Pitch Portfolio Link:</b> <code>{portfolio}</code>\n\n"
+        "To update your portfolio URL inside custom pitches, send:\n"
+        "<code>/setportfolio https://your-portfolio.dev</code>"
+    )
+
+
+def build_settings_keyboard(user: dict[str, Any]) -> dict[str, Any]:
+    alerts_label = "🔔 Alerts: ON (Tap to Mute)" if user.get("alerts_enabled", True) else "🔕 Alerts: OFF (Tap to Enable)"
+    min_score = int(user.get("min_score", 65))
     return {
         "inline_keyboard": [
+            [{"text": alerts_label, "callback_data": "cfg:toggle_alerts"}],
             [
-                {"text": "🔍 Scan Now", "callback_data": "cmd:scan"},
-                {"text": "💎 GitHub Bounties", "callback_data": "cmd:bounties"},
+                {
+                    "text": f"{'✅ ' if min_score == s else ''}Score {s}+",
+                    "callback_data": f"cfg:score:{s}",
+                }
+                for s in (55, 65, 75, 85)
             ],
             [
-                {"text": "📊 Stats", "callback_data": "cmd:stats"},
-                {"text": "🌐 Portfolio", "url": PORTFOLIO_URL},
+                {"text": "🛠️ Edit Skills", "callback_data": "cmd:start"},
+                {"text": "🚀 Scan Now", "callback_data": "cmd:scan"},
             ],
         ]
     }
 
 
-def format_start_dashboard() -> str:
+def format_stats_message(chat_id: str | None = None) -> str:
+    st = get_stats(chat_id=chat_id)
     return (
-        "🎯 <b>Zero-Paywall Direct-Contact Sniper</b>\n"
-        "100% Free Direct Clients &amp; Paid Bounties Only.\n\n"
-        "<b>Active Free Sources:</b>\n"
-        "• Reddit Clients (<code>r/forhire</code>, <code>r/freelance_forhire</code>, <code>r/hiring</code>, <code>r/remotejs</code>, <code>r/Jobs4Bitcoins</code>, <code>r/laravel</code>, <code>r/nextjs</code>)\n"
-        "• Hacker News (<code>Ask HN: Who is hiring?</code> direct emails)\n"
-        "• GitHub Paid Bounties (<code>TS/JS/Python/PHP/Rust/Kotlin</code>)\n"
-        "• Free Remote APIs (<code>Remotive</code>, <code>Himalayas</code>, <code>Jobicy</code>, <code>Arbeitnow</code>, <code>WWR</code>)\n\n"
-        "<b>Active Filters:</b>\n"
-        "• Paywall Killer: Blocks Upwork, Fiverr, Freelancer, Toptal, FlexJobs, Bark, Guru &amp; redirect traps\n"
-        "• Role Blacklist: Drops Recruiter, HR, Sales, Marketing, Support, Copywriter\n"
-        f"• AI Match Threshold: <b>{MIN_MATCH_SCORE}/100+</b>\n\n"
-        "<b>Commands:</b> /scan • /bounties • /stats"
-    )
-
-
-def format_stats_message() -> str:
-    st = get_stats()
-    return (
-        "📊 <b>Job Sniper — Live Statistics</b>\n\n"
-        f"🔎 <b>Total Scanned:</b> {st['total_scanned']}\n"
-        f"🛡️ <b>Paywalls Blocked:</b> {st['paywalls_filtered']}\n"
-        f"🚫 <b>Non-Dev / Geo-Locked Dropped:</b> {st['non_dev_filtered']}\n"
-        f"📨 <b>Leads Sent:</b> {st['leads_sent']}\n"
-        f"✅ <b>Applied:</b> {st['applied_count']}\n"
-        f"❌ <b>Skipped:</b> {st['skipped_count']}\n"
-        f"🗂️ <b>Total Tracked in SQLite:</b> {st['total_tracked']}"
+        "📊 <b>Job Sniper — Live Radar Stats</b>\n\n"
+        f"🔎 <b>Total Listings Scanned:</b> {st['total_scanned']}\n"
+        f"🛡️ <b>Paywalls Destroyed:</b> {st['paywalls_filtered']}\n"
+        f"🚫 <b>Off-Target / Geo-Locked Dropped:</b> {st['non_dev_filtered']}\n"
+        f"🗂️ <b>Deduplicated Job Pool:</b> {st['total_tracked']}\n"
+        f"👥 <b>Active Hunters:</b> {st['total_users']}\n\n"
+        f"📨 <b>Your Leads Received:</b> {st['sent_count'] + st['applied_count'] + st['saved_count']}\n"
+        f"✅ <b>Applied:</b> {st['applied_count']} | ⭐ <b>Saved:</b> {st['saved_count']} | ❌ <b>Skipped:</b> {st['skipped_count']}"
     )
 
 
@@ -230,14 +317,12 @@ async def tg_api(
         try:
             resp = await client.post(url, json=payload, timeout=timeout)
             if resp.status_code == 429 and attempt == 0:
-                retry_after = int(
-                    resp.json().get("parameters", {}).get("retry_after", 4)
-                )
-                await asyncio.sleep(max(1, min(retry_after, 30)) + 1)
+                retry_after = int(resp.json().get("parameters", {}).get("retry_after", 4))
+                await asyncio.sleep(max(1, min(retry_after, 25)) + 1)
                 continue
             data = resp.json()
             if not resp.is_success or not data.get("ok"):
-                print(f"[ERROR] Telegram {method} failed ({resp.status_code}): {resp.text[:300]}")
+                print(f"[ERROR] Telegram {method} failed ({resp.status_code}): {resp.text[:250]}")
                 return None
             return data
         except Exception as exc:
@@ -274,107 +359,177 @@ async def _register_bot_commands(client: httpx.AsyncClient, token: str) -> None:
         "setMyCommands",
         {
             "commands": [
-                {"command": "start", "description": "Show active sources, filters & actions"},
-                {"command": "scan", "description": "Scan all free direct-contact sources now"},
-                {"command": "bounties", "description": "Fetch latest open paid GitHub bounties"},
-                {"command": "stats", "description": "View SQLite scanned, blocked & applied stats"},
+                {"command": "start", "description": "Onboarding wizard: skills, mode & launch"},
+                {"command": "scan", "description": "Live scan across 10+ free job sources"},
+                {"command": "fresh", "description": "First-mover leads posted in last 6 hours"},
+                {"command": "direct", "description": "Direct client emails & Reddit DMs only"},
+                {"command": "bounties", "description": "Live paid open-source bounties"},
+                {"command": "saved", "description": "View your bookmarked opportunities"},
+                {"command": "settings", "description": "Configure alerts, min score & portfolio"},
+                {"command": "stats", "description": "Personal & global sniper radar stats"},
             ]
         },
     )
 
 
 async def run_scan_cycle(
+    *,
+    target_chat_id: str | None = None,
     bounties_only: bool = False,
+    fresh_only: bool = False,
+    direct_only: bool = False,
     notify: bool = True,
 ) -> dict[str, Any]:
-    """Execute a full fetch -> paywall/role filter -> AI analyze -> SQLite -> Telegram cycle."""
+    """Fetch 10+ free sources -> filter + Deep Link X-Ray -> LocalBrain score per user -> Telegram."""
     init_db()
     all_jobs: list[JobListing] = await fetch_all_sources(bounties_only=bounties_only)
     increment_metric("total_scanned", len(all_jobs))
 
-    unseen = filter_unseen_jobs(all_jobs)
-    if not unseen:
-        sync_seen_json()
-        return {
-            "fetched": len(all_jobs),
-            "unseen": 0,
-            "filter_stats": FilterStats(),
-            "evaluated": 0,
-            "sent": 0,
-        }
-
-    kept, rejected, fstats = await filter_candidates(unseen, follow_redirects=True)
+    kept, rejected, fstats = await filter_candidates(
+        all_jobs, follow_redirects=True, xray_limit=15
+    )
     for rej_job, reason in rejected:
-        record_filtered(rej_job, status=f"rejected_{reason}")
+        upsert_job_pool(rej_job, status=f"rejected_{reason}")
 
     increment_metric("paywalls_filtered", fstats.paywalls_blocked)
     increment_metric(
         "non_dev_filtered", fstats.role_blacklisted + fstats.geo_locked + fstats.off_stack
     )
 
-    analyzed = await analyze_jobs(kept)
-    sent_count = 0
+    if target_chat_id:
+        users = [get_or_create_user(target_chat_id)]
+    else:
+        users = list_alert_users()
+        if not users:
+            default_cid = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+            if default_cid:
+                users = [get_or_create_user(default_cid)]
 
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    total_sent = 0
+    evaluated_count = 0
 
     async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
-        for item in analyzed:
-            job: JobListing = item["job"]
-            analysis: dict[str, Any] = item["analysis"]
-
-            if not analysis.get("should_alert", False):
-                upsert_lead(job, analysis, status="rejected_ai")
+        for user in users:
+            cid = str(user["chat_id"])
+            unseen = get_unseen_jobs_for_user(cid, kept)
+            if not unseen:
                 continue
 
-            msg_id: int | None = None
-            if notify:
-                if not token or not chat_id:
-                    raise RuntimeError(
-                        "TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID must be set to send alerts."
-                    )
-                text = format_lead_message(job.to_dict(), analysis)
-                markup = build_lead_keyboard(
-                    job_id=job.id,
-                    title=job.title,
-                    listing_url=job.url,
-                    apply_url=job.apply_url,
-                    contact_method=str(analysis.get("contact_method") or job.contact_method),
-                    extracted_email=analysis.get("extracted_email") or job.extracted_email,
-                    status="new",
-                )
-                msg_id = await send_telegram_message(client, token, chat_id, text, markup)
-                if msg_id is not None:
-                    sent_count += 1
-                    increment_metric("leads_sent", 1)
-                    await asyncio.sleep(0.5)
+            effective_bounties = bounties_only or (user.get("mode") == "bounties" and not fresh_only and not direct_only)
+            effective_direct = direct_only or (user.get("mode") == "direct" and not bounties_only)
 
-            upsert_lead(
-                job,
-                analysis,
-                status="new" if msg_id is not None else "evaluated",
-                telegram_message_id=msg_id,
+            ranked = rank_and_analyze_jobs(
+                unseen,
+                user_skills=user.get("skills"),
+                portfolio_url=str(user.get("portfolio_url") or PORTFOLIO_URL),
+                min_score=int(user.get("min_score") or 65),
             )
+            evaluated_count = max(evaluated_count, len(ranked))
+
+            user_sent = 0
+            for item in ranked:
+                job: JobListing = item["job"]
+                analysis: dict[str, Any] = item["analysis"]
+
+                if not analysis.get("should_alert", False):
+                    continue
+                if effective_bounties and analysis.get("contact_method") not in ("github_issue", "algora_bounty"):
+                    continue
+                if effective_direct and analysis.get("contact_method") not in ("email", "reddit_dm"):
+                    continue
+                if fresh_only:
+                    age_h = analysis.get("age_hours")
+                    if age_h is None or age_h > 6.0:
+                        continue
+
+                msg_id: int | None = None
+                if notify:
+                    if not token:
+                        raise RuntimeError("TELEGRAM_BOT_TOKEN must be set to send alerts.")
+                    j_hash = compute_job_hash(job.url, job.id)
+                    text = format_lead_message(job.to_dict(), analysis)
+                    markup = build_lead_keyboard(
+                        job_hash=j_hash,
+                        title=job.title,
+                        listing_url=job.url,
+                        apply_url=job.apply_url,
+                        contact_method=str(analysis.get("contact_method") or job.contact_method),
+                        extracted_email=analysis.get("extracted_email") or job.extracted_email,
+                        status="sent",
+                    )
+                    msg_id = await send_telegram_message(client, token, cid, text, markup)
+                    if msg_id is not None:
+                        total_sent += 1
+                        user_sent += 1
+                        increment_metric("leads_sent", 1)
+                        await asyncio.sleep(0.45)
+
+                record_user_lead(
+                    cid,
+                    job,
+                    analysis,
+                    status="sent" if msg_id is not None else "evaluated",
+                    telegram_message_id=msg_id,
+                )
+                if user_sent >= MAX_LEADS_PER_SCAN:
+                    break
 
     sync_seen_json()
     return {
         "fetched": len(all_jobs),
-        "unseen": len(unseen),
+        "kept": len(kept),
         "filter_stats": fstats,
-        "evaluated": len(analyzed),
-        "sent": sent_count,
+        "evaluated": evaluated_count,
+        "sent": total_sent,
     }
 
 
 def _format_scan_report(label: str, summary: dict[str, Any]) -> str:
     fs: FilterStats = summary["filter_stats"]
+    xray = fs.xray_stats
+    xray_line = (
+        f"• Deep X-Ray: inspected <b>{xray.inspected}</b>, ATS found <b>{xray.ats_detected}</b>, emails harvested <b>{xray.emails_harvested}</b>\n"
+        if xray
+        else ""
+    )
     return (
         f"✅ <b>{html.escape(label)} Complete</b>\n"
-        f"• Fetched: <b>{summary['fetched']}</b> ({summary['unseen']} unseen)\n"
-        f"• Paywalls Killed: <b>{fs.paywalls_blocked}</b>\n"
-        f"• Non-Dev / Geo Dropped: <b>{fs.role_blacklisted + fs.geo_locked + fs.off_stack}</b>\n"
-        f"• AI Evaluated: <b>{summary['evaluated']}</b>\n"
-        f"• High-Match Alerts Sent: <b>{summary['sent']}</b>"
+        f"• Fetched Live: <b>{summary['fetched']}</b> | Passed Pre-Filter: <b>{summary['kept']}</b>\n"
+        f"• Paywalls Killed: <b>{fs.paywalls_blocked}</b> | Off-Target: <b>{fs.role_blacklisted + fs.geo_locked + fs.off_stack}</b>\n"
+        + xray_line
+        + f"• High-Match Leads Delivered: <b>{summary['sent']}</b>"
+    )
+
+
+async def _send_saved_list(client: httpx.AsyncClient, token: str, chat_id: str) -> None:
+    rows = get_saved_leads(chat_id, limit=8)
+    if not rows:
+        await send_telegram_message(
+            client,
+            token,
+            chat_id,
+            "⭐ You don't have any saved leads yet. Tap <b>⭐ Save</b> on any job card to bookmark it!",
+        )
+        return
+
+    lines = ["⭐ <b>Your Saved Opportunities (Latest 8):</b>\n"]
+    buttons: list[list[dict[str, str]]] = []
+    for idx, row in enumerate(rows, start=1):
+        title = html.escape(_truncate(str(row.get("title") or "Job"), 75))
+        source = html.escape(str(row.get("source") or ""))
+        score = int(row.get("score") or 0)
+        lines.append(f"{idx}. <b>[{score}/100]</b> {title} (<code>{source}</code>)")
+        target_url = str(row.get("url") or row.get("apply_url") or "")
+        if target_url.startswith("http"):
+            buttons.append([{"text": f"🔗 Open #{idx}: {_truncate(row.get('title') or 'Lead', 32)}", "url": target_url}])
+
+    await send_telegram_message(
+        client,
+        token,
+        chat_id,
+        "\n".join(lines),
+        {"inline_keyboard": buttons} if buttons else None,
     )
 
 
@@ -384,83 +539,174 @@ async def _handle_command(
     chat_id: str,
     command_text: str,
     scan_lock: asyncio.Lock,
+    username: str = "",
+    first_name: str = "",
 ) -> None:
-    cmd = command_text.strip().split()[0].split("@")[0].lower()
+    parts = command_text.strip().split(maxsplit=1)
+    cmd = parts[0].split("@")[0].lower()
+    arg = parts[1].strip() if len(parts) > 1 else ""
+    user = get_or_create_user(chat_id, username=username, first_name=first_name)
 
     if cmd == "/start":
         await send_telegram_message(
-            client, token, chat_id, format_start_dashboard(), _dashboard_keyboard()
+            client, token, chat_id, format_start_dashboard(user), build_onboarding_keyboard(user)
         )
+    elif cmd == "/settings":
+        await send_telegram_message(
+            client, token, chat_id, format_settings_message(user), build_settings_keyboard(user)
+        )
+    elif cmd == "/setportfolio":
+        if not arg.startswith(("http://", "https://")):
+            await send_telegram_message(
+                client,
+                token,
+                chat_id,
+                "⚠️ Usage: <code>/setportfolio https://your-portfolio.dev</code>",
+            )
+            return
+        updated = set_user_portfolio(chat_id, arg)
+        await send_telegram_message(
+            client,
+            token,
+            chat_id,
+            f"✅ Portfolio updated to <code>{html.escape(updated['portfolio_url'])}</code>!",
+        )
+    elif cmd == "/saved":
+        await _send_saved_list(client, token, chat_id)
     elif cmd == "/stats":
         await send_telegram_message(
-            client, token, chat_id, format_stats_message(), _dashboard_keyboard()
+            client, token, chat_id, format_stats_message(chat_id), build_onboarding_keyboard(user)
         )
-    elif cmd == "/scan":
+    elif cmd in ("/scan", "/fresh", "/direct", "/bounties"):
         if scan_lock.locked():
             await send_telegram_message(
-                client, token, chat_id, "⏳ A scan is already running. Please wait a moment..."
+                client, token, chat_id, "⏳ A live scan is already running. Please wait a few seconds..."
             )
             return
-        await send_telegram_message(
-            client, token, chat_id, "🔍 Scanning all free direct-contact sources..."
-        )
+        labels = {
+            "/scan": ("Personalized Sniper Scan", "🔍 Scanning 10+ free sources for your stack..."),
+            "/fresh": ("Fresh (<6h) First-Mover Scan", "⚡ Hunting ultra-fresh jobs posted in the last 6 hours..."),
+            "/direct": ("Direct Email & Reddit DM Scan", "💬 Hunting direct client emails & Reddit PM leads only..."),
+            "/bounties": ("Paid Bounties Scan", "💰 Fetching latest open paid bounties (GitHub & Algora)..."),
+        }
+        title_label, status_msg = labels[cmd]
+        await send_telegram_message(client, token, chat_id, status_msg)
         async with scan_lock:
-            summary = await run_scan_cycle(bounties_only=False, notify=True)
-        await send_telegram_message(
-            client, token, chat_id, _format_scan_report("Full Scan", summary)
-        )
-    elif cmd == "/bounties":
-        if scan_lock.locked():
-            await send_telegram_message(
-                client, token, chat_id, "⏳ A scan is already running. Please wait a moment..."
+            summary = await run_scan_cycle(
+                target_chat_id=chat_id,
+                bounties_only=(cmd == "/bounties"),
+                fresh_only=(cmd == "/fresh"),
+                direct_only=(cmd == "/direct"),
+                notify=True,
             )
-            return
         await send_telegram_message(
-            client, token, chat_id, "💎 Fetching latest open paid GitHub bounties..."
-        )
-        async with scan_lock:
-            summary = await run_scan_cycle(bounties_only=True, notify=True)
-        await send_telegram_message(
-            client, token, chat_id, _format_scan_report("GitHub Bounties", summary)
+            client, token, chat_id, _format_scan_report(title_label, summary)
         )
 
 
 async def _handle_callback(
     client: httpx.AsyncClient,
     token: str,
-    allowed_chat_id: str,
     callback: dict[str, Any],
     scan_lock: asyncio.Lock,
 ) -> None:
     cb_id = str(callback.get("id") or "")
     data = str(callback.get("data") or "")
     message = callback.get("message") or {}
-    msg_chat_id = str((message.get("chat") or {}).get("id") or "")
+    chat_id = str((message.get("chat") or {}).get("id") or "")
     msg_id = message.get("message_id")
+    from_user = callback.get("from") or {}
+    username = str(from_user.get("username") or "")
+    first_name = str(from_user.get("first_name") or "")
 
-    if allowed_chat_id and msg_chat_id != allowed_chat_id:
+    if not chat_id:
         await tg_api(client, token, "answerCallbackQuery", {"callback_query_id": cb_id})
         return
 
     if data.startswith("cmd:"):
         action = data.split(":", 1)[1]
         await tg_api(client, token, "answerCallbackQuery", {"callback_query_id": cb_id})
-        await _handle_command(client, token, msg_chat_id, f"/{action}", scan_lock)
+        await _handle_command(
+            client, token, chat_id, f"/{action}", scan_lock, username=username, first_name=first_name
+        )
         return
 
-    if ":" not in data:
-        await tg_api(client, token, "answerCallbackQuery", {"callback_query_id": cb_id})
+    if data.startswith("skill:"):
+        skill_key = data.split(":", 1)[1]
+        user = toggle_user_skill(chat_id, skill_key)
+        await tg_api(client, token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": "Stack updated!"})
+        if msg_id:
+            await tg_api(
+                client,
+                token,
+                "editMessageText",
+                {
+                    "chat_id": chat_id,
+                    "message_id": msg_id,
+                    "text": format_start_dashboard(user),
+                    "parse_mode": "HTML",
+                    "disable_web_page_preview": True,
+                    "reply_markup": build_onboarding_keyboard(user),
+                },
+            )
         return
 
-    action, job_id = data.split(":", 1)
-    if action == "noop":
-        await tg_api(client, token, "answerCallbackQuery", {"callback_query_id": cb_id})
+    if data.startswith("mode:"):
+        mode_key = data.split(":", 1)[1]
+        user = set_user_mode(chat_id, mode_key)
+        await tg_api(client, token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": f"Mode: {mode_key}"})
+        if msg_id:
+            await tg_api(
+                client,
+                token,
+                "editMessageText",
+                {
+                    "chat_id": chat_id,
+                    "message_id": msg_id,
+                    "text": format_start_dashboard(user),
+                    "parse_mode": "HTML",
+                    "disable_web_page_preview": True,
+                    "reply_markup": build_onboarding_keyboard(user),
+                },
+            )
         return
 
-    if action in ("applied", "skip"):
-        new_status = "applied" if action == "applied" else "skipped"
-        lead = update_lead_status(job_id, new_status)
-        toast = "✅ Marked as Applied!" if new_status == "applied" else "❌ Skipped lead."
+    if data.startswith("cfg:"):
+        parts = data.split(":")
+        if parts[1] == "toggle_alerts":
+            user = toggle_user_alerts(chat_id)
+        elif parts[1] == "score" and len(parts) == 3 and parts[2].isdigit():
+            user = set_user_min_score(chat_id, int(parts[2]))
+        else:
+            user = get_or_create_user(chat_id)
+        await tg_api(client, token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": "Settings saved!"})
+        if msg_id:
+            await tg_api(
+                client,
+                token,
+                "editMessageText",
+                {
+                    "chat_id": chat_id,
+                    "message_id": msg_id,
+                    "text": format_settings_message(user),
+                    "parse_mode": "HTML",
+                    "disable_web_page_preview": True,
+                    "reply_markup": build_settings_keyboard(user),
+                },
+            )
+        return
+
+    if data.startswith("status:"):
+        _, new_status, job_hash = data.split(":", 2)
+        if new_status not in ("applied", "saved", "skipped"):
+            await tg_api(client, token, "answerCallbackQuery", {"callback_query_id": cb_id})
+            return
+        lead = update_user_lead_status(chat_id, job_hash, new_status)
+        toast = {
+            "applied": "✅ Marked as Applied!",
+            "saved": "⭐ Saved to bookmarks (/saved)!",
+            "skipped": "❌ Skipped lead.",
+        }[new_status]
         await tg_api(
             client,
             token,
@@ -468,43 +714,54 @@ async def _handle_callback(
             {"callback_query_id": cb_id, "text": toast},
         )
         if lead and msg_id:
+            contact_method = str(lead.get("contact_method") or "direct_apply")
+            contact_val = str(lead.get("contact_value") or "")
+            extracted_email = contact_val if contact_method == "email" and "@" in contact_val else None
             analysis = {
-                "match_score": lead.get("match_score", 0),
-                "contact_method": lead.get("contact_method", "direct_apply"),
-                "extracted_email": lead.get("extracted_email"),
+                "match_score": lead.get("score", 0),
+                "contact_method": contact_method,
+                "extracted_email": extracted_email,
                 "budget": lead.get("budget", "Not specified"),
+                "freshness_label": "Tracked",
                 "darija_summary": lead.get("darija_summary", ""),
                 "custom_pitch": lead.get("custom_pitch", ""),
             }
-            new_text = format_lead_message(lead, analysis, status_label=new_status)
-            new_kb = build_lead_keyboard(
-                job_id=job_id,
-                title=str(lead.get("title") or ""),
-                listing_url=str(lead.get("url") or ""),
-                apply_url=str(lead.get("apply_url") or ""),
-                contact_method=str(lead.get("contact_method") or "direct_apply"),
-                extracted_email=lead.get("extracted_email"),
-                status=new_status,
-            )
+            job_dict = {
+                "source": lead.get("source", ""),
+                "title": lead.get("title", ""),
+                "budget": lead.get("budget", ""),
+                "contact_method": contact_method,
+                "extracted_email": extracted_email,
+            }
             await tg_api(
                 client,
                 token,
                 "editMessageText",
                 {
-                    "chat_id": msg_chat_id,
+                    "chat_id": chat_id,
                     "message_id": msg_id,
-                    "text": new_text,
+                    "text": format_lead_message(job_dict, analysis, status_label=new_status),
                     "parse_mode": "HTML",
                     "disable_web_page_preview": True,
-                    "reply_markup": new_kb,
+                    "reply_markup": build_lead_keyboard(
+                        job_hash=job_hash,
+                        title=str(lead.get("title") or ""),
+                        listing_url=str(lead.get("url") or ""),
+                        apply_url=str(lead.get("apply_url") or ""),
+                        contact_method=contact_method,
+                        extracted_email=extracted_email,
+                        status=new_status,
+                    ),
                 },
             )
+        return
+
+    await tg_api(client, token, "answerCallbackQuery", {"callback_query_id": cb_id})
 
 
 async def run_polling_bot() -> None:
-    """Run interactive Telegram long-polling bot + periodic background scans."""
+    """Run multi-user interactive Telegram Command Center + periodic background scanner."""
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-    allowed_chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
     if not token:
         raise RuntimeError("TELEGRAM_BOT_TOKEN must be set to run the Telegram bot.")
 
@@ -514,18 +771,18 @@ async def run_polling_bot() -> None:
     async def periodic_scanner() -> None:
         while True:
             await asyncio.sleep(BOT_SCAN_INTERVAL_MINUTES * 60)
-            if not allowed_chat_id or scan_lock.locked():
+            if scan_lock.locked():
                 continue
             try:
                 async with scan_lock:
-                    summary = await run_scan_cycle(bounties_only=False, notify=True)
+                    summary = await run_scan_cycle(notify=True)
                 print(f"[AUTO-SCAN] {summary}")
             except Exception as exc:
                 print(f"[WARN] Periodic scan error: {exc}")
 
     async with httpx.AsyncClient(timeout=40.0) as client:
         await _register_bot_commands(client, token)
-        print("[BOT] Telegram Command Center online (long-polling + auto-scan).")
+        print("[BOT] Multi-User Telegram Sniper online (zero external API keys).")
         bg_task = asyncio.create_task(periodic_scanner())
         offset = 0
 
@@ -548,24 +805,24 @@ async def run_polling_bot() -> None:
 
                 for upd in res.get("result") or []:
                     offset = max(offset, int(upd.get("update_id", 0)) + 1)
-
                     if "callback_query" in upd:
-                        await _handle_callback(
-                            client,
-                            token,
-                            allowed_chat_id,
-                            upd["callback_query"],
-                            scan_lock,
-                        )
+                        await _handle_callback(client, token, upd["callback_query"], scan_lock)
                     elif "message" in upd:
                         msg = upd["message"]
                         chat_id = str((msg.get("chat") or {}).get("id") or "")
                         text = str(msg.get("text") or "").strip()
-                        if not text.startswith("/"):
+                        if not chat_id or not text.startswith("/"):
                             continue
-                        if allowed_chat_id and chat_id != allowed_chat_id:
-                            continue
-                        await _handle_command(client, token, chat_id, text, scan_lock)
+                        from_user = msg.get("from") or {}
+                        await _handle_command(
+                            client,
+                            token,
+                            chat_id,
+                            text,
+                            scan_lock,
+                            username=str(from_user.get("username") or ""),
+                            first_name=str(from_user.get("first_name") or ""),
+                        )
         finally:
             bg_task.cancel()
 
@@ -575,11 +832,16 @@ async def send_test_dashboard() -> bool:
     chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
     if not token or not chat_id:
         raise RuntimeError(
-            "TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID environment variables must be set."
+            "TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID must be set to send the test dashboard."
         )
+    user = get_or_create_user(chat_id)
     async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
         await _register_bot_commands(client, token)
         msg_id = await send_telegram_message(
-            client, token, chat_id, format_start_dashboard(), _dashboard_keyboard()
+            client,
+            token,
+            chat_id,
+            format_start_dashboard(user),
+            build_onboarding_keyboard(user),
         )
         return msg_id is not None
