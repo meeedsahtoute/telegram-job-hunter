@@ -1,0 +1,48 @@
+"""Async multi-source job fetchers package."""
+
+from __future__ import annotations
+
+import asyncio
+
+import httpx
+
+from config import REQUEST_TIMEOUT
+from sources.github_bounties import fetch_github_bounties
+from sources.hackernews import fetch_hackernews_jobs
+from sources.models import JobListing
+from sources.reddit import fetch_reddit_jobs
+from sources.remote_apis import fetch_remote_api_jobs
+
+
+async def fetch_all_sources(bounties_only: bool = False) -> list[JobListing]:
+    """Fetch jobs across all configured free direct-contact sources concurrently."""
+    limits = httpx.Limits(max_keepalive_connections=10, max_connections=20)
+    async with httpx.AsyncClient(
+        follow_redirects=True, timeout=REQUEST_TIMEOUT, limits=limits
+    ) as client:
+        if bounties_only:
+            return await fetch_github_bounties(client)
+
+        results = await asyncio.gather(
+            fetch_reddit_jobs(client),
+            fetch_hackernews_jobs(client),
+            fetch_github_bounties(client),
+            fetch_remote_api_jobs(client),
+            return_exceptions=True,
+        )
+
+    all_jobs: list[JobListing] = []
+    for res in results:
+        if isinstance(res, list):
+            all_jobs.extend(res)
+    return all_jobs
+
+
+__all__ = [
+    "JobListing",
+    "fetch_all_sources",
+    "fetch_github_bounties",
+    "fetch_hackernews_jobs",
+    "fetch_reddit_jobs",
+    "fetch_remote_api_jobs",
+]

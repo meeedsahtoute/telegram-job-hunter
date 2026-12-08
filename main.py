@@ -1,109 +1,161 @@
-"""CLI entry point for the Telegram AI Job Hunter Agent."""
+"""CLI entry point for Zero-Paywall Direct-Contact Job Sniper."""
 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import sys
+from collections import Counter
 
-from ai_filter import evaluate_jobs, passes_keyword_prefilter
-from config import MIN_ALERT_SCORE
-from notifier import notify_matches, send_test_message
-from scrapers import scrape_all
-from state import filter_unseen, load_seen_ids, save_seen_ids
+from bot.telegram_bot import run_polling_bot, run_scan_cycle, send_test_dashboard
+from core.ai_engine import analyze_jobs
+from core.filters import filter_candidates
+from sources import JobListing, fetch_all_sources
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Hunt freelance & remote dev jobs, filter with GitHub Models "
-            "(with local fallback), and alert on Telegram."
+            "Zero-Paywall Direct-Contact Job Sniper: hunts free client gigs, "
+            "HN direct emails, GitHub bounties, and worldwide remote dev roles."
         )
     )
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Scrape and evaluate/preview candidates without sending Telegram messages or saving state.",
+        help="Fetch live listings, run anti-paywall/blacklist/AI scoring, and print 3 verified leads.",
+    )
+    parser.add_argument(
+        "--bot",
+        action="store_true",
+        help="Start interactive Telegram Command Center (/start, /scan, /bounties, /stats + buttons).",
+    )
+    parser.add_argument(
+        "--bounties",
+        action="store_true",
+        help="Run a one-shot GitHub Paid Bounties scan and alert on Telegram.",
     )
     parser.add_argument(
         "--test-telegram",
         action="store_true",
-        help="Send a test confirmation message to Telegram and exit.",
+        help="Send the interactive Telegram dashboard test message and exit.",
     )
     return parser.parse_args()
 
 
-def _print_dry_run_results(evaluated: list[dict]) -> None:
-    print(f"\n[DRY RUN] Evaluated {len(evaluated)} candidate(s):")
-    for idx, item in enumerate(evaluated, start=1):
-        job = item["job"]
-        ev = item["evaluation"]
-        engine = item.get("engine", "unknown")
-        status = "ALERT" if (ev["is_match"] and ev["score"] >= MIN_ALERT_SCORE) else "SKIP"
-        print(f"\n--- Result {idx} [{status}] Score: {ev['score']}/10 ({engine}) ---")
-        print(f"Source : {job['source']}")
-        print(f"Title  : {job['title']}")
-        print(f"Budget : {ev['budget']}")
-        print(f"URL    : {job['url']}")
-        print(f"Darija : {ev['darija_summary']}")
-        print(f"Pitch  : {ev['pitch']}")
+def _pick_diverse_candidates(
+    candidates: list[JobListing], limit: int = 12
+) -> list[JobListing]:
+    """Interleave candidates across source groups so dry-run previews diverse leads."""
+    buckets: dict[str, list[JobListing]] = {}
+    for job in candidates:
+        key = job.source.split()[0]
+        buckets.setdefault(key, []).append(job)
+
+    picked: list[JobListing] = []
+    while len(picked) < limit and any(buckets.values()):
+        for key in list(buckets.keys()):
+            group = buckets[key]
+            if group:
+                picked.append(group.pop(0))
+                if len(picked) >= limit:
+                    break
+    return picked
 
 
-def main() -> int:
+async def _run_dry_run() -> int:
+    # Ensure Windows UTF-8 console output does not fail on emojis/Darija/Arabic
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+    print("[DRY RUN] Fetching live listings from Reddit, HN, GitHub Bounties & Remote APIs...")
+    all_jobs = await fetch_all_sources(bounties_only=False)
+    by_source = Counter(j.source for j in all_jobs)
+    print(f"[DRY RUN] Total fetched: {len(all_jobs)} | Sources: {dict(by_source)}")
+
+    kept, rejected, fstats = await filter_candidates(all_jobs, follow_redirects=True)
+    print(
+        f"[DRY RUN] Filter summary -> Kept: {fstats.kept} | "
+        f"Paywalls killed: {fstats.paywalls_blocked} | "
+        f"Role blacklisted: {fstats.role_blacklisted} | "
+        f"Geo-locked: {fstats.geo_locked} | "
+        f"Off-stack: {fstats.off_stack} (total rejected: {len(rejected)})"
+    )
+
+    if not kept:
+        print("[DRY RUN] No candidates survived the anti-paywall & relevance filters.")
+        return 0
+
+    sample = _pick_diverse_candidates(kept, limit=15)
+    evaluated = await analyze_jobs(sample, max_items=15)
+    verified = [
+        item for item in evaluated if item["analysis"].get("should_alert", False)
+    ]
+
+    print(
+        f"\n[DRY RUN] Verified free direct-contact leads ({len(verified)} passed >= threshold). "
+        "Showing top 3:\n"
+    )
+
+    shown = verified[:3]
+    if not shown:
+        print("[DRY RUN] No candidate reached MIN_MATCH_SCORE in this batch.")
+        return 0
+
+    for idx, item in enumerate(shown, start=1):
+        job: JobListing = item["job"]
+        ev = item["analysis"]
+        engine = item["engine"]
+        print(f"=== Lead #{idx} | Score: {ev['match_score']}/100 | Engine: {engine} ===")
+        print(f"Source        : {job.source}")
+        print(f"Title         : {job.title}")
+        print(f"Contact Type  : {ev['contact_method']}")
+        if ev.get("extracted_email"):
+            print(f"Direct Email  : {ev['extracted_email']}")
+        print(f"Direct Action : {job.apply_url}")
+        print(f"Listing URL   : {job.url}")
+        print(f"Budget        : {ev['budget']}")
+        print(f"Darija        : {ev['darija_summary']}")
+        print(f"Custom Pitch  : {ev['custom_pitch']}\n")
+
+    return 0
+
+
+async def _async_main() -> int:
     args = parse_args()
 
     if args.test_telegram:
-        ok = send_test_message()
+        ok = await send_test_dashboard()
         if ok:
-            print("[OK] Telegram test alert sent successfully.")
+            print("[OK] Interactive Telegram dashboard sent successfully.")
             return 0
-        print("[ERROR] Failed to send Telegram test alert.", file=sys.stderr)
+        print("[ERROR] Failed to send Telegram test dashboard.", file=sys.stderr)
         return 1
 
-    seen_ids = load_seen_ids()
-    all_jobs = scrape_all()
-    print(f"[INFO] Scraped {len(all_jobs)} total listings.")
-
-    unseen_jobs = filter_unseen(all_jobs, seen_ids)
-    print(f"[INFO] Found {len(unseen_jobs)} unseen listings.")
-
-    if not unseen_jobs:
-        print("[INFO] No new listings to process.")
-        return 0
-
-    candidates: list[dict[str, str]] = []
-    rejected_ids: list[str] = []
-    for job in unseen_jobs:
-        if passes_keyword_prefilter(job):
-            candidates.append(job)
-        else:
-            rejected_ids.append(job["id"])
-
-    print(
-        f"[INFO] Pre-filter kept {len(candidates)} candidate(s), "
-        f"rejected {len(rejected_ids)} listing(s)."
-    )
-
     if args.dry_run:
-        if not candidates:
-            print("[DRY RUN] No candidates passed the keyword pre-filter.")
-            return 0
-        evaluated, _ = evaluate_jobs(candidates)
-        _print_dry_run_results(evaluated)
+        return await _run_dry_run()
+
+    if args.bot:
+        await run_polling_bot()
         return 0
 
-    if not candidates:
-        save_seen_ids(seen_ids + rejected_ids)
-        print("[INFO] Saved rejected IDs; no evaluations needed.")
-        return 0
-
-    evaluated, evaluated_ids = evaluate_jobs(candidates)
-    sent_count = notify_matches(evaluated)
-    print(f"[INFO] Evaluated {len(evaluated_ids)} candidate(s); sent {sent_count} Telegram alert(s).")
-
-    # Mark rejected and actually evaluated jobs as seen; leave capped overflow for next run.
-    updated_seen = save_seen_ids(seen_ids + rejected_ids + evaluated_ids)
-    print(f"[INFO] Saved {len(updated_seen)} seen job ID(s) to state.")
+    summary = await run_scan_cycle(bounties_only=args.bounties, notify=True)
+    fs = summary["filter_stats"]
+    print(
+        f"[INFO] Fetched={summary['fetched']} Unseen={summary['unseen']} "
+        f"PaywallsBlocked={fs.paywalls_blocked} "
+        f"NonDevOrGeo={fs.role_blacklisted + fs.geo_locked + fs.off_stack} "
+        f"Evaluated={summary['evaluated']} Sent={summary['sent']}"
+    )
     return 0
+
+
+def main() -> int:
+    try:
+        return asyncio.run(_async_main())
+    except KeyboardInterrupt:
+        print("\n[INFO] Stopped by user.")
+        return 0
 
 
 if __name__ == "__main__":

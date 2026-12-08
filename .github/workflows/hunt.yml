@@ -6,7 +6,12 @@ on:
   workflow_dispatch:
     inputs:
       test_telegram:
-        description: Send a Telegram test alert instead of running a full hunt
+        description: Send the interactive Telegram dashboard test message
+        required: false
+        type: boolean
+        default: false
+      bounties_only:
+        description: Scan only open GitHub Paid Bounties
         required: false
         type: boolean
         default: false
@@ -32,25 +37,31 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Run Job Hunter
+      - name: Run Zero-Paywall Job Sniper
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PORTFOLIO_URL: ${{ vars.PORTFOLIO_URL || 'https://mohammeddev.vercel.app' }}
+          MIN_MATCH_SCORE: ${{ vars.MIN_MATCH_SCORE || '75' }}
         run: |
           if [ "${{ inputs.test_telegram }}" = "true" ]; then
             python main.py --test-telegram
+          elif [ "${{ inputs.bounties_only }}" = "true" ]; then
+            python main.py --bounties
           else
             python main.py
           fi
 
-      - name: Commit and push updated seen jobs
+      - name: Commit and push updated state
         if: ${{ inputs.test_telegram != true }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/seen_jobs.json
+          git add data/jobs.db data/seen_jobs.json
           if ! git diff --cached --quiet; then
-            git commit -m "chore: update seen_jobs.json [skip ci]"
+            git commit -m "chore: update job sniper state [skip ci]"
             git push
           fi
