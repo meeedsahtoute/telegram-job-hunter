@@ -1,0 +1,9 @@
+services:
+  job-sniper:
+    build: .
+    container_name: telegram-job-hunter
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data

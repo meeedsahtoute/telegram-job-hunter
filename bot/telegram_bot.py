@@ -13,6 +13,7 @@ import httpx
 
 from config import (
     BOT_SCAN_INTERVAL_MINUTES,
+    FOLLOWUP_DAYS,
     MODE_OPTIONS,
     PORTFOLIO_URL,
     REQUEST_TIMEOUT,
@@ -20,10 +21,13 @@ from config import (
 )
 from core.cv_generator import generate_tailored_cv_pdf, inspect_cv_adaptation
 from core.db import (
+    blacklist_company,
     compute_job_hash,
+    get_blacklisted_company_norms,
     get_due_followups,
     get_job_for_cv,
     get_or_create_user,
+    get_pipeline_summary,
     get_pool_ghost_history,
     get_saved_leads,
     get_stats,
@@ -44,6 +48,7 @@ from core.db import (
     upsert_job_pool,
 )
 from core.filters import FilterStats, filter_candidates
+from core.intelligence import deduplicate_jobs_fuzzy, normalize_company
 from core.local_brain import rank_and_analyze_jobs
 from sources import JobListing, fetch_all_sources
 
@@ -90,12 +95,33 @@ def _contact_badge(contact_method: str) -> str:
     }.get(contact_method, "🟢 Free Direct Apply")
 
 
+def _extract_company_target(company: str, title: str) -> str:
+    clean_comp = (company or "").strip()
+    if clean_comp and not clean_comp.startswith("u/"):
+        return clean_comp
+    if " - " in (title or ""):
+        return title.rsplit(" - ", 1)[-1].strip()
+    return _clean_subject(title)
+
+
+def _recruiter_search_url(company: str, title: str) -> str:
+    target = _extract_company_target(company, title)
+    query = quote_plus(f"{target} Technical Recruiter OR Hiring Manager")
+    return f"https://www.linkedin.com/search/results/people/?keywords={query}"
+
+
+def _ghost_badge(level: str, reason: str) -> str:
+    icon = {"High": "🔴", "Medium": "🟡"}.get(level, "🟢")
+    suffix = f" — <i>{html.escape(reason)}</i>" if reason else ""
+    return f"👻 <b>Ghost Risk:</b> {icon} <code>{html.escape(level)}</code>{suffix}"
+
+
 def format_lead_message(
     job: dict[str, Any],
     analysis: dict[str, Any],
     status_label: str | None = None,
 ) -> str:
-    """Format an HTML lead card with score, freshness, ghost warning, Darija & copyable pitch."""
+    """Format an HTML lead card with score, freshness, ghost risk, Darija & copyable pitch."""
     score = int(analysis.get("match_score", 0))
     freshness = html.escape(str(analysis.get("freshness_label") or "Recent"))
     source = html.escape(str(job.get("source") or "Unknown"))
@@ -114,18 +140,22 @@ def format_lead_message(
     pitch = html.escape(_truncate(str(analysis.get("custom_pitch") or ""), 1150))
 
     banner = {
-        "applied": "✅ <b>STATUS: APPLIED</b>\n",
+        "applied": "✅ <b>STATUS: APPLIED (5d follow-up scheduled)</b>\n",
         "saved": "⭐ <b>STATUS: SAVED</b>\n",
         "skipped": "❌ <b>STATUS: SKIPPED</b>\n",
+        "blacklisted": "🚫 <b>COMPANY BLACKLISTED</b>\n",
     }.get(status_label or "", "")
 
     lines = [
         banner + f"<b>{html.escape(_score_badge(score))}</b> | ⚡ <code>{freshness}</code> | <code>{source}</code>",
         f"{contact_label}",
     ]
-    if analysis.get("ghost_risk"):
-        reason = html.escape(str(analysis.get("ghost_reason") or "Stale / Reposted"))
-        lines.append(f"👻 <b>Ghost Risk:</b> <i>{reason}</i>")
+    ghost_level = str(
+        analysis.get("ghost_risk_level")
+        or ("Medium" if analysis.get("ghost_risk") else "Low")
+    )
+    ghost_reason = str(analysis.get("ghost_reason") or "")
+    lines.append(_ghost_badge(ghost_level, ghost_reason))
     lines.append(f"<b>{title}</b>")
     if budget and budget != "Not specified":
         lines.append(f"💰 <b>Budget:</b> {budget}")
@@ -161,8 +191,9 @@ def build_lead_keyboard(
     contact_method: str,
     extracted_email: str | None,
     status: str = "sent",
+    company: str = "",
 ) -> dict[str, Any]:
-    """Build inline action buttons using valid HTTPS URLs + SQLite status callbacks."""
+    """Build inline CRM action buttons (CV, Recruiter Sniper, Applied, Blacklist)."""
     row1: list[dict[str, str]] = []
 
     if contact_method == "email" and extracted_email:
@@ -188,16 +219,20 @@ def build_lead_keyboard(
 
     row2 = [
         {"text": "📄 Tailored CV", "callback_data": f"cv:{job_hash}"},
+        {"text": "🎯 Find Recruiter", "url": _recruiter_search_url(company, title)},
+    ]
+    row3 = [
+        {
+            "text": "✅ Applied (Follow-up scheduled)" if status == "applied" else "✅ Mark Applied",
+            "callback_data": f"status:applied:{job_hash}",
+        },
         {
             "text": "⭐ Saved ✓" if status == "saved" else "⭐ Save",
             "callback_data": f"status:saved:{job_hash}",
         },
     ]
-    row3 = [
-        {
-            "text": "✅ Applied ✓" if status == "applied" else "✅ Applied",
-            "callback_data": f"status:applied:{job_hash}",
-        },
+    row4 = [
+        {"text": "🚫 Blacklist Company", "callback_data": f"blacklist:{job_hash}"},
         {
             "text": "❌ Skipped" if status == "skipped" else "❌ Skip",
             "callback_data": f"status:skipped:{job_hash}",
@@ -207,7 +242,7 @@ def build_lead_keyboard(
     keyboard: list[list[dict[str, str]]] = []
     if row1:
         keyboard.append(row1)
-    keyboard.extend([row2, row3])
+    keyboard.extend([row2, row3, row4])
     return {"inline_keyboard": keyboard}
 
 
@@ -228,7 +263,7 @@ def format_start_dashboard(user: dict[str, Any]) -> str:
         f"🎯 <b>Min Score:</b> <b>{int(user.get('min_score', 65))}/100</b> | 🔔 <b>Auto-Alerts:</b> {alerts_str}\n"
         f"🌐 <b>Portfolio:</b> <code>{portfolio}</code>\n\n"
         "<b>Tap your skills &amp; mode below, then press 🚀 Start Hunting Now:</b>\n"
-        "<i>Commands:</i> /scan • /fresh • /direct • /bounties • /saved • /followups • /settings • /stats"
+        "<i>Commands:</i> /scan • /fresh • /direct • /bounties • /saved • /pipeline • /followups • /settings • /stats"
     )
 
 
@@ -412,12 +447,41 @@ def format_followup_message(row: dict[str, Any]) -> str:
         f"Let me know if you'd like to schedule a quick chat. Best, {name}"
     )
     return (
-        "⏰ <b>4-Day Follow-Up Reminder</b>\n"
-        f"You marked this lead as Applied 4+ days ago (<code>{source}</code>):\n"
+        f"⏰ <b>{FOLLOWUP_DAYS}-Day Follow-Up Reminder</b>\n"
+        f"You marked this lead as Applied {FOLLOWUP_DAYS}+ days ago (<code>{source}</code>):\n"
         f"<b>{title}</b>\n\n"
         "📋 <b>Quick Follow-Up Message (tap to copy):</b>\n"
         f"<pre>{html.escape(followup_text)}</pre>"
     )
+
+
+def format_pipeline_message(chat_id: str) -> str:
+    """Render user's Mini-CRM pipeline: applied jobs, pending follow-ups & company blacklist."""
+    pipe = get_pipeline_summary(chat_id)
+    st = get_stats(chat_id=chat_id)
+    applied = pipe["applied_jobs"]
+    pending = pipe["pending_followups"]
+    blacklisted = pipe["blacklisted_companies"]
+
+    lines = [
+        "📋 <b>Mini-CRM Pipeline</b>",
+        f"✅ Applied: <b>{st['applied_count']}</b> | ⏰ Pending Follow-ups: <b>{len(pending)}</b> | 🚫 Blacklisted: <b>{len(blacklisted)}</b>\n",
+    ]
+    if applied:
+        lines.append("<b>Recent Applied Leads:</b>")
+        for row in applied[:6]:
+            title = html.escape(_truncate(str(row.get("title") or "Role"), 55))
+            due = str(row.get("follow_up_due") or "")[:10]
+            flag = "✓ followed up" if row.get("followup_sent") else f"follow-up {due}"
+            lines.append(f"• {title} (<code>{html.escape(flag)}</code>)")
+    else:
+        lines.append("<i>No applied leads tracked yet. Tap ✅ Mark Applied on any job card.</i>")
+
+    if blacklisted:
+        names = ", ".join(html.escape(b["company_display"]) for b in blacklisted[:8])
+        lines.extend(["", f"🚫 <b>Blacklisted Companies:</b> <code>{names}</code>"])
+
+    return "\n".join(lines)
 
 
 def build_followup_keyboard(row: dict[str, Any]) -> dict[str, Any]:
@@ -443,9 +507,9 @@ async def process_due_followups(
     client: httpx.AsyncClient | None = None,
     token: str = "",
     chat_id: str | None = None,
-    days: int = 4,
+    days: int = FOLLOWUP_DAYS,
 ) -> int:
-    """Send due 4-day follow-up CRM reminders and mark followup_sent = 1."""
+    """Send due 5-day follow-up CRM reminders and mark followup_sent = 1."""
     due = get_due_followups(chat_id=chat_id, days=days)
     if not due or not token:
         return 0
@@ -488,7 +552,8 @@ async def _register_bot_commands(client: httpx.AsyncClient, token: str) -> None:
                 {"command": "direct", "description": "Direct client emails & Reddit DMs only"},
                 {"command": "bounties", "description": "Live paid open-source bounties"},
                 {"command": "saved", "description": "View your bookmarked opportunities"},
-                {"command": "followups", "description": "Check 4-day applied leads needing follow-up"},
+                {"command": "pipeline", "description": "Mini-CRM: applied leads, follow-ups & blacklist"},
+                {"command": "followups", "description": "Check 5-day applied leads needing follow-up"},
                 {"command": "setprofile", "description": "Set CV profile: Name | Email | Portfolio | GitHub"},
                 {"command": "settings", "description": "Configure alerts, min score & portfolio"},
                 {"command": "stats", "description": "Personal & global sniper radar stats"},
@@ -505,7 +570,7 @@ async def run_scan_cycle(
     direct_only: bool = False,
     notify: bool = True,
 ) -> dict[str, Any]:
-    """Fetch 12+ free sources -> filter + Deep Link X-Ray -> LocalBrain + Ghost score -> Telegram."""
+    """Fetch 12+ free sources -> filter + X-Ray + fuzzy dedup -> LocalBrain + Ghost score -> Telegram."""
     init_db()
     all_jobs: list[JobListing] = await fetch_all_sources(
         bounties_only=bounties_only,
@@ -519,6 +584,7 @@ async def run_scan_cycle(
     for rej_job, reason in rejected:
         upsert_job_pool(rej_job, status=f"rejected_{reason}")
 
+    kept, fuzzy_dups = deduplicate_jobs_fuzzy(kept)
     increment_metric("paywalls_filtered", fstats.paywalls_blocked)
     increment_metric(
         "non_dev_filtered", fstats.role_blacklisted + fstats.geo_locked + fstats.off_stack
@@ -541,7 +607,12 @@ async def run_scan_cycle(
     async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
         for user in users:
             cid = str(user["chat_id"])
-            unseen = get_unseen_jobs_for_user(cid, kept)
+            blacklisted_norms = get_blacklisted_company_norms(cid)
+            unseen = [
+                j
+                for j in get_unseen_jobs_for_user(cid, kept)
+                if not (j.author and normalize_company(j.author) in blacklisted_norms)
+            ]
             if not unseen:
                 continue
 
@@ -600,6 +671,7 @@ async def run_scan_cycle(
                         contact_method=str(analysis.get("contact_method") or job.contact_method),
                         extracted_email=analysis.get("extracted_email") or job.extracted_email,
                         status="sent",
+                        company=job.author,
                     )
                     msg_id = await send_telegram_message(client, token, cid, text, markup)
                     if msg_id is not None:
@@ -625,6 +697,7 @@ async def run_scan_cycle(
     return {
         "fetched": len(all_jobs),
         "kept": len(kept),
+        "fuzzy_dups": fuzzy_dups,
         "filter_stats": fstats,
         "evaluated": evaluated_count,
         "sent": total_sent,
@@ -741,14 +814,24 @@ async def _handle_command(
             f"✅ CV & Pitch profile updated for <b>{html.escape(updated['full_name'])}</b> (<code>{html.escape(updated['email'])}</code>)!",
         )
     elif cmd == "/followups":
-        sent_cnt = await process_due_followups(client=client, token=token, chat_id=chat_id, days=4)
+        sent_cnt = await process_due_followups(
+            client=client, token=token, chat_id=chat_id, days=FOLLOWUP_DAYS
+        )
         if sent_cnt == 0:
             await send_telegram_message(
                 client,
                 token,
                 chat_id,
-                "✨ No 4-day applied leads currently need a follow-up.",
+                f"✨ No {FOLLOWUP_DAYS}-day applied leads currently need a follow-up.",
             )
+    elif cmd == "/pipeline":
+        await send_telegram_message(
+            client,
+            token,
+            chat_id,
+            format_pipeline_message(chat_id),
+            build_onboarding_keyboard(user),
+        )
     elif cmd == "/saved":
         await _send_saved_list(client, token, chat_id)
     elif cmd == "/stats":
@@ -909,6 +992,72 @@ async def _handle_callback(
         await send_telegram_document(client, token, chat_id, filename, pdf_bytes, caption)
         return
 
+    if data.startswith("blacklist:"):
+        job_hash = data.split(":", 1)[1]
+        job_row = get_job_for_cv(job_hash)
+        if not job_row:
+            await tg_api(
+                client,
+                token,
+                "answerCallbackQuery",
+                {"callback_query_id": cb_id, "text": "Lead not found."},
+            )
+            return
+        comp_name = _extract_company_target(
+            str(job_row.get("company") or ""), str(job_row.get("title") or "")
+        )
+        blacklist_company(chat_id, comp_name)
+        lead = update_user_lead_status(chat_id, job_hash, "skipped")
+        await tg_api(
+            client,
+            token,
+            "answerCallbackQuery",
+            {"callback_query_id": cb_id, "text": f"🚫 Blacklisted {comp_name}!"},
+        )
+        if lead and msg_id:
+            contact_method = str(lead.get("contact_method") or "direct_apply")
+            contact_val = str(lead.get("contact_value") or "")
+            extracted_email = contact_val if contact_method == "email" and "@" in contact_val else None
+            analysis = {
+                "match_score": lead.get("score", 0),
+                "contact_method": contact_method,
+                "extracted_email": extracted_email,
+                "budget": lead.get("budget", "Not specified"),
+                "freshness_label": "Tracked",
+                "darija_summary": lead.get("darija_summary", ""),
+                "custom_pitch": lead.get("custom_pitch", ""),
+            }
+            job_dict = {
+                "source": lead.get("source", ""),
+                "title": lead.get("title", ""),
+                "budget": lead.get("budget", ""),
+                "contact_method": contact_method,
+                "extracted_email": extracted_email,
+            }
+            await tg_api(
+                client,
+                token,
+                "editMessageText",
+                {
+                    "chat_id": chat_id,
+                    "message_id": msg_id,
+                    "text": format_lead_message(job_dict, analysis, status_label="blacklisted"),
+                    "parse_mode": "HTML",
+                    "disable_web_page_preview": True,
+                    "reply_markup": build_lead_keyboard(
+                        job_hash=job_hash,
+                        title=str(lead.get("title") or ""),
+                        listing_url=str(lead.get("url") or ""),
+                        apply_url=str(lead.get("apply_url") or ""),
+                        contact_method=contact_method,
+                        extracted_email=extracted_email,
+                        status="skipped",
+                        company=str(lead.get("company") or comp_name),
+                    ),
+                },
+            )
+        return
+
     if data.startswith("status:"):
         _, new_status, job_hash = data.split(":", 2)
         if new_status not in ("applied", "saved", "skipped"):
@@ -916,7 +1065,7 @@ async def _handle_callback(
             return
         lead = update_user_lead_status(chat_id, job_hash, new_status)
         toast = {
-            "applied": "✅ Marked as Applied!",
+            "applied": "✅ Applied (5d follow-up scheduled)!",
             "saved": "⭐ Saved to bookmarks (/saved)!",
             "skipped": "❌ Skipped lead.",
         }[new_status]
@@ -964,6 +1113,7 @@ async def _handle_callback(
                         contact_method=contact_method,
                         extracted_email=extracted_email,
                         status=new_status,
+                        company=str(lead.get("company") or ""),
                     ),
                 },
             )
@@ -998,7 +1148,9 @@ async def run_polling_bot() -> None:
             await asyncio.sleep(6 * 3600)
             try:
                 async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as f_client:
-                    sent = await process_due_followups(client=f_client, token=token, days=4)
+                    sent = await process_due_followups(
+                        client=f_client, token=token, days=FOLLOWUP_DAYS
+                    )
                 if sent:
                     print(f"[FOLLOWUPS] Sent {sent} reminder(s).")
             except Exception as exc:

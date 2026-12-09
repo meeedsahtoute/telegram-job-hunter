@@ -6,6 +6,7 @@ import re
 from typing import Any
 
 from fpdf import FPDF
+from fpdf.enums import XPos, YPos
 
 from config import OWNER_PROFILE
 
@@ -165,7 +166,7 @@ def inspect_cv_adaptation(
 def _draw_section_header(pdf: FPDF, title: str) -> None:
     pdf.set_font("Helvetica", "B", 10)
     pdf.set_text_color(20, 45, 85)
-    pdf.cell(0, 5.5, _ascii_safe(title.upper()), ln=1)
+    pdf.cell(0, 5.5, _ascii_safe(title.upper()), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
     y = pdf.get_y()
     pdf.set_draw_color(180, 195, 215)
     pdf.set_line_width(0.3)
@@ -180,7 +181,14 @@ def _render_experience(pdf: FPDF) -> None:
     pdf.cell(125, 4.8, _ascii_safe("Full-Stack Web Developer Intern - Joepify"))
     pdf.set_font("Helvetica", "I", 8.5)
     pdf.set_text_color(85, 90, 100)
-    pdf.cell(0, 4.8, _ascii_safe("Rotterdam (Remote) | Mar 2026 - Sep 2026"), align="R", ln=1)
+    pdf.cell(
+        0,
+        4.8,
+        _ascii_safe("Rotterdam (Remote) | Mar 2026 - Sep 2026"),
+        align="R",
+        new_x=XPos.LMARGIN,
+        new_y=YPos.NEXT,
+    )
 
     pdf.set_font("Helvetica", "", 8.7)
     pdf.set_text_color(45, 45, 52)
@@ -200,11 +208,17 @@ def _render_projects(pdf: FPDF, ordered_projects: list[dict[str, Any]]) -> None:
     for proj in ordered_projects:
         pdf.set_font("Helvetica", "B", 9.3)
         pdf.set_text_color(25, 25, 30)
-        pdf.cell(0, 4.6, _ascii_safe(proj["name"]), ln=1)
+        pdf.cell(0, 4.6, _ascii_safe(proj["name"]), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
 
         pdf.set_font("Helvetica", "I", 8.2)
         pdf.set_text_color(75, 85, 100)
-        pdf.cell(0, 4.0, _ascii_safe(f"Stack: {proj['tech']}"), ln=1)
+        pdf.cell(
+            0,
+            4.0,
+            _ascii_safe(f"Stack: {proj['tech']}"),
+            new_x=XPos.LMARGIN,
+            new_y=YPos.NEXT,
+        )
 
         pdf.set_font("Helvetica", "", 8.6)
         pdf.set_text_color(45, 45, 52)
@@ -229,11 +243,11 @@ def generate_tailored_cv_pdf(
     # Header
     pdf.set_font("Helvetica", "B", 16)
     pdf.set_text_color(15, 23, 42)
-    pdf.cell(0, 7.0, _ascii_safe(prof["full_name"]), ln=1)
+    pdf.cell(0, 7.0, _ascii_safe(prof["full_name"]), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
 
     pdf.set_font("Helvetica", "B", 10.5)
     pdf.set_text_color(14, 116, 144)
-    pdf.cell(0, 5.2, _ascii_safe(plan["headline"]), ln=1)
+    pdf.cell(0, 5.2, _ascii_safe(plan["headline"]), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
 
     contact_parts = [
         prof["location"],

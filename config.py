@@ -12,6 +12,7 @@ try:
 except ImportError:
     pass
 
+VERSION = "3.0.0"
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 SEEN_JOBS_PATH = DATA_DIR / "seen_jobs.json"
@@ -21,6 +22,7 @@ MAX_SEEN_IDS = 4000
 MAX_DESCRIPTION_CHARS = 3500
 REQUEST_TIMEOUT = 15.0
 REDIRECT_CHECK_TIMEOUT = 4.0
+FOLLOWUP_DAYS = 5
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -42,6 +44,73 @@ PORTFOLIO_URL = (
 )
 GITHUB_URL = "https://github.com/meeedsahtoute"
 ATS_TIMEOUT = 6.0
+
+
+def _csv_env(name: str, default: tuple[str, ...]) -> tuple[str, ...]:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    parsed = tuple(item.strip() for item in raw.split(",") if item.strip())
+    return parsed or default
+
+
+ATS_GREENHOUSE_SLUGS: tuple[str, ...] = _csv_env(
+    "ATS_GREENHOUSE_COMPANIES",
+    (
+        "vercel",
+        "cloudflare",
+        "gitlab",
+        "canonical",
+        "planetscale",
+        "tailscale",
+        "grafanalabs",
+        "datadog",
+        "figma",
+        "airtable",
+        "netlify",
+        "mongodb",
+        "cockroachlabs",
+        "fastly",
+        "brex",
+        "discord",
+        "reddit",
+        "coinbase",
+        "twilio",
+        "scaleai",
+    ),
+)
+
+ATS_LEVER_SLUGS: tuple[str, ...] = _csv_env(
+    "ATS_LEVER_COMPANIES",
+    (
+        "neon",
+        "outreach",
+        "spotify",
+        "binance",
+        "veeva",
+        "palantir",
+    ),
+)
+
+ATS_ASHBY_SLUGS: tuple[str, ...] = _csv_env(
+    "ATS_ASHBY_COMPANIES",
+    (
+        "linear",
+        "replit",
+        "posthog",
+        "modal",
+        "vanta",
+        "supabase",
+        "elevenlabs",
+        "perplexity",
+        "resend",
+        "clerk",
+        "mintlify",
+        "ashby",
+        "cohere",
+        "deepgram",
+    ),
+)
 
 OWNER_PROFILE = {
     "full_name": "Mohammed Assahtout",

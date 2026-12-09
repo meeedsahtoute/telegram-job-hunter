@@ -11,6 +11,7 @@ from collections import Counter
 from bot.telegram_bot import run_polling_bot, run_scan_cycle, send_test_dashboard
 from core.db import get_pool_ghost_history
 from core.filters import filter_candidates
+from core.intelligence import deduplicate_jobs_fuzzy
 from core.local_brain import rank_and_analyze_jobs
 from sources import JobListing, fetch_all_sources
 
@@ -106,22 +107,24 @@ async def _run_dry_run() -> int:
         print("[DRY RUN] No candidates survived the anti-paywall & relevance filters.")
         return 0
 
+    kept, fuzzy_dups = deduplicate_jobs_fuzzy(kept)
     ghost_history = get_pool_ghost_history(kept)
     evaluated = rank_and_analyze_jobs(kept, ghost_history=ghost_history)
     verified = [item for item in evaluated if item["analysis"].get("should_alert", False)]
     shown = _pick_diverse_verified(evaluated, limit=5)
 
     print(
-        f"\n[DRY RUN] LocalBrain (0 API keys) -> {len(verified)} verified leads >= threshold. "
-        f"Showing top {len(shown)}:\n"
+        f"\n[DRY RUN] Intelligence -> Fuzzy dedup removed: {fuzzy_dups} | "
+        f"{len(verified)} verified leads >= threshold. Showing top {len(shown)}:\n"
     )
 
     for idx, item in enumerate(shown, start=1):
         job: JobListing = item["job"]
         ev = item["analysis"]
-        ghost_tag = f" | GHOST RISK: {ev['ghost_reason']}" if ev.get("ghost_risk") else ""
+        ghost_lvl = ev.get("ghost_risk_level", "Low")
+        ghost_detail = f" ({ev['ghost_reason']})" if ev.get("ghost_reason") else ""
         print(
-            f"=== Lead #{idx} | Score: {ev['match_score']}/100 | Freshness: {ev['freshness_label']} | Type: {ev['job_type']}{ghost_tag} ==="
+            f"=== Lead #{idx} | Score: {ev['match_score']}/100 | Freshness: {ev['freshness_label']} | Ghost: {ghost_lvl}{ghost_detail} ==="
         )
         print(f"Source        : {job.source}")
         print(f"Title         : {job.title}")

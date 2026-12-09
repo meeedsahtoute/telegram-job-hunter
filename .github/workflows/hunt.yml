@@ -24,8 +24,18 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout repository
+      - name: Checkout source code (main)
         uses: actions/checkout@v4
+
+      - name: Restore state snapshot from orphan state branch
+        if: ${{ inputs.test_telegram != true }}
+        run: |
+          git fetch origin state:refs/remotes/origin/state 2>/dev/null || true
+          if git show-ref --verify --quiet refs/remotes/origin/state; then
+            mkdir -p data
+            git show origin/state:data/jobs.db > data/jobs.db 2>/dev/null || rm -f data/jobs.db
+            git show origin/state:data/seen_jobs.json > data/seen_jobs.json 2>/dev/null || rm -f data/seen_jobs.json
+          fi
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -40,7 +50,7 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          PORTFOLIO_URL: ${{ vars.PORTFOLIO_URL || 'https://mohammeddev.vercel.app' }}
+          PORTFOLIO_URL: ${{ vars.PORTFOLIO_URL || 'https://mohammed-ast-dev.vercel.app' }}
           MIN_MATCH_SCORE: ${{ vars.MIN_MATCH_SCORE || '65' }}
         run: |
           if [ "${{ inputs.test_telegram }}" = "true" ]; then
@@ -51,13 +61,31 @@ jobs:
             python main.py --scan
           fi
 
-      - name: Commit and push updated state
+      - name: Persist state snapshot to dedicated orphan state branch
         if: ${{ inputs.test_telegram != true }}
         run: |
+          mkdir -p /tmp/sniper_state
+          cp -f data/jobs.db /tmp/sniper_state/jobs.db 2>/dev/null || true
+          cp -f data/seen_jobs.json /tmp/sniper_state/seen_jobs.json 2>/dev/null || true
+          rm -rf data/jobs.db data/seen_jobs.json
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/jobs.db data/seen_jobs.json
+
+          if git show-ref --verify --quiet refs/remotes/origin/state; then
+            git checkout -f -B state origin/state
+          else
+            git checkout --orphan state
+            git rm -rf --cached . >/dev/null 2>&1 || true
+            find . -mindepth 1 -maxdepth 1 ! -name '.git' -exec rm -rf {} +
+          fi
+
+          mkdir -p data
+          cp -f /tmp/sniper_state/jobs.db data/jobs.db 2>/dev/null || true
+          cp -f /tmp/sniper_state/seen_jobs.json data/seen_jobs.json 2>/dev/null || true
+          git add -f data/
+
           if ! git diff --cached --quiet; then
-            git commit -m "chore: update job sniper state [skip ci]"
-            git push
+            git commit -m "chore: update bot state snapshot [skip ci]"
+            git push origin state
           fi

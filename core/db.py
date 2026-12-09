@@ -15,11 +15,13 @@ from typing import Any, Iterator
 from config import (
     DB_PATH,
     DEFAULT_USER_SKILLS,
+    FOLLOWUP_DAYS,
     MAX_SEEN_IDS,
     MIN_MATCH_SCORE,
     OWNER_PROFILE,
     SEEN_JOBS_PATH,
 )
+from core.intelligence import normalize_company
 from sources.models import JobListing
 
 
@@ -121,9 +123,21 @@ def _create_tables(conn: sqlite3.Connection) -> None:
             custom_pitch TEXT DEFAULT '',
             telegram_message_id INTEGER,
             applied_at TEXT DEFAULT '',
+            follow_up_due TEXT DEFAULT '',
             followup_sent INTEGER NOT NULL DEFAULT 0,
             updated_at TEXT NOT NULL,
             PRIMARY KEY (chat_id, job_hash)
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS blacklisted_companies (
+            chat_id TEXT NOT NULL,
+            company_norm TEXT NOT NULL,
+            company_display TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (chat_id, company_norm)
         )
         """
     )
@@ -162,6 +176,7 @@ def _create_tables(conn: sqlite3.Connection) -> None:
         "user_leads",
         {
             "applied_at": "TEXT DEFAULT ''",
+            "follow_up_due": "TEXT DEFAULT ''",
             "followup_sent": "INTEGER NOT NULL DEFAULT 0",
         },
     )
@@ -565,15 +580,20 @@ def record_user_lead(
     db_path: Path = DB_PATH,
 ) -> str:
     j_hash = upsert_job_pool(job, status="active", db_path=db_path)
-    now = _utc_now()
+    now_dt = datetime.now(timezone.utc)
+    now = now_dt.isoformat()
     applied_at = now if status == "applied" else ""
+    follow_up_due = (
+        (now_dt + timedelta(days=FOLLOWUP_DAYS)).isoformat() if status == "applied" else ""
+    )
     with _connect(db_path) as conn:
         conn.execute(
             """
             INSERT INTO user_leads(
                 chat_id, job_hash, status, score, darija_summary,
-                custom_pitch, telegram_message_id, applied_at, followup_sent, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                custom_pitch, telegram_message_id, applied_at, follow_up_due,
+                followup_sent, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
             ON CONFLICT(chat_id, job_hash) DO UPDATE SET
                 status = excluded.status,
                 score = excluded.score,
@@ -581,6 +601,7 @@ def record_user_lead(
                 custom_pitch = excluded.custom_pitch,
                 telegram_message_id = COALESCE(excluded.telegram_message_id, user_leads.telegram_message_id),
                 applied_at = CASE WHEN excluded.status = 'applied' AND COALESCE(user_leads.applied_at, '') = '' THEN excluded.applied_at ELSE user_leads.applied_at END,
+                follow_up_due = CASE WHEN excluded.status = 'applied' AND COALESCE(user_leads.follow_up_due, '') = '' THEN excluded.follow_up_due ELSE user_leads.follow_up_due END,
                 updated_at = excluded.updated_at
             """,
             (
@@ -592,6 +613,7 @@ def record_user_lead(
                 str(analysis.get("custom_pitch") or ""),
                 telegram_message_id,
                 applied_at,
+                follow_up_due,
                 now,
             ),
         )
@@ -602,10 +624,12 @@ def record_user_lead(
 def update_user_lead_status(
     chat_id: str, job_hash: str, status: str, db_path: Path = DB_PATH
 ) -> dict[str, Any] | None:
-    """Update lead status ('applied', 'saved', 'skipped') and set applied_at when applied."""
+    """Update lead status ('applied', 'saved', 'skipped') and schedule +5d follow_up_due."""
     init_db(db_path)
     cid = str(chat_id)
-    now = _utc_now()
+    now_dt = datetime.now(timezone.utc)
+    now = now_dt.isoformat()
+    follow_up_due = (now_dt + timedelta(days=FOLLOWUP_DAYS)).isoformat()
     with _connect(db_path) as conn:
         if status == "applied":
             conn.execute(
@@ -613,10 +637,11 @@ def update_user_lead_status(
                 UPDATE user_leads
                 SET status = ?,
                     applied_at = CASE WHEN COALESCE(applied_at, '') = '' THEN ? ELSE applied_at END,
+                    follow_up_due = CASE WHEN COALESCE(follow_up_due, '') = '' THEN ? ELSE follow_up_due END,
                     updated_at = ?
                 WHERE chat_id = ? AND job_hash = ?
                 """,
-                (status, now, now, cid, job_hash),
+                (status, now, follow_up_due, now, cid, job_hash),
             )
         else:
             conn.execute(
@@ -639,13 +664,14 @@ def update_user_lead_status(
 
 def get_due_followups(
     chat_id: str | None = None,
-    days: int = 4,
+    days: int = FOLLOWUP_DAYS,
     now: datetime | None = None,
     db_path: Path = DB_PATH,
 ) -> list[dict[str, Any]]:
-    """Return applied leads older than `days` where followup_sent == 0."""
+    """Return applied leads whose 5-day follow_up_due has elapsed and followup_sent == 0."""
     init_db(db_path)
     ref = now or datetime.now(timezone.utc)
+    ref_iso = ref.isoformat()
     cutoff = (ref - timedelta(days=days)).isoformat()
     with _connect(db_path) as conn:
         query = """
@@ -657,16 +683,90 @@ def get_due_followups(
             LEFT JOIN users u ON u.chat_id = ul.chat_id
             WHERE ul.status = 'applied'
               AND COALESCE(ul.followup_sent, 0) = 0
-              AND COALESCE(ul.applied_at, '') != ''
-              AND ul.applied_at <= ?
+              AND (
+                  (COALESCE(ul.follow_up_due, '') != '' AND ul.follow_up_due <= ?)
+                  OR (COALESCE(ul.applied_at, '') != '' AND ul.applied_at <= ?)
+              )
         """
-        params: list[Any] = [cutoff]
+        params: list[Any] = [ref_iso, cutoff]
         if chat_id:
             query += " AND ul.chat_id = ?"
             params.append(str(chat_id))
         query += " ORDER BY ul.applied_at ASC LIMIT 15"
         rows = conn.execute(query, params).fetchall()
         return [dict(r) for r in rows]
+
+
+def blacklist_company(
+    chat_id: str, company_name: str, db_path: Path = DB_PATH
+) -> str:
+    """Persistently blacklist a company for this user and return normalized name."""
+    init_db(db_path)
+    norm = normalize_company(company_name)
+    if not norm:
+        return ""
+    with _connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO blacklisted_companies(chat_id, company_norm, company_display, created_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(chat_id, company_norm) DO UPDATE SET
+                company_display = excluded.company_display
+            """,
+            (str(chat_id), norm, company_name.strip(), _utc_now()),
+        )
+        conn.commit()
+    return norm
+
+
+def get_blacklisted_companies(
+    chat_id: str, db_path: Path = DB_PATH
+) -> list[dict[str, str]]:
+    init_db(db_path)
+    with _connect(db_path) as conn:
+        rows = conn.execute(
+            "SELECT company_norm, company_display, created_at FROM blacklisted_companies "
+            "WHERE chat_id = ? ORDER BY created_at DESC",
+            (str(chat_id),),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_blacklisted_company_norms(
+    chat_id: str, db_path: Path = DB_PATH
+) -> set[str]:
+    return {r["company_norm"] for r in get_blacklisted_companies(chat_id, db_path=db_path)}
+
+
+def get_pipeline_summary(
+    chat_id: str, db_path: Path = DB_PATH
+) -> dict[str, Any]:
+    """Return active applied leads, pending 5-day follow-ups, and blacklisted companies."""
+    init_db(db_path)
+    cid = str(chat_id)
+    with _connect(db_path) as conn:
+        applied_rows = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT ul.job_hash, ul.score, ul.applied_at, ul.follow_up_due, ul.followup_sent,
+                       j.title, j.company, j.source, j.url
+                FROM user_leads ul
+                JOIN jobs j ON j.job_hash = ul.job_hash
+                WHERE ul.chat_id = ? AND ul.status = 'applied'
+                ORDER BY ul.applied_at DESC
+                LIMIT 15
+                """,
+                (cid,),
+            ).fetchall()
+        ]
+    pending_followups = [r for r in applied_rows if not int(r.get("followup_sent") or 0)]
+    blacklisted = get_blacklisted_companies(cid, db_path=db_path)
+    return {
+        "applied_jobs": applied_rows,
+        "pending_followups": pending_followups,
+        "blacklisted_companies": blacklisted,
+    }
 
 
 def mark_followup_sent(chat_id: str, job_hash: str, db_path: Path = DB_PATH) -> None:

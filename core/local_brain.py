@@ -8,6 +8,7 @@ from email.utils import parsedate_to_datetime
 from typing import Any
 
 from config import DEFAULT_USER_SKILLS, MIN_MATCH_SCORE, PORTFOLIO_URL
+from core.intelligence import GhostAssessment, assess_ghost_risk
 from sources.models import JobListing, clean_text, extract_budget
 
 PAYWALL_DOMAINS: tuple[str, ...] = (
@@ -128,40 +129,15 @@ TASK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("MVP / Web App", re.compile(r"\b(mvp|saas|web\s*app|next\.?js|react|full[\s-]?stack|portal)\b", re.IGNORECASE)),
 )
 
-EVERGREEN_SPAM_RE = re.compile(
-    r"\b("
-    r"evergreen\s+requisition|always\s+accepting\s+applications|"
-    r"talent\s+pool|future\s+opportunities|ongoing\s+pipeline|"
-    r"general\s+interest\s+application"
-    r")\b",
-    re.IGNORECASE,
-)
-
-
 def detect_ghost_risk(
     job: JobListing,
     age_hours: float | None,
     pool_meta: tuple[str, int] | None = None,
     now: datetime | None = None,
 ) -> tuple[bool, str]:
-    """Flag stale (>21d), reposted (14d+), or evergreen talent-pool listings."""
-    if age_hours is not None and age_hours > 21 * 24:
-        return True, "Posted >21d ago"
-
-    combined = f"{job.title}\n{job.description[:1500]}"
-    if EVERGREEN_SPAM_RE.search(combined):
-        return True, "Evergreen talent pool"
-
-    if pool_meta:
-        earliest_iso, seen_count = pool_meta
-        earliest_dt = parse_published_datetime(earliest_iso)
-        if earliest_dt and seen_count >= 2:
-            ref = now or datetime.now(timezone.utc)
-            span_days = (ref - earliest_dt.astimezone(timezone.utc)).total_seconds() / 86400.0
-            if span_days >= 14.0:
-                return True, f"Reposted over {int(span_days)}d (seen {seen_count}x)"
-
-    return False, ""
+    """Delegate ghost detection to core.intelligence.assess_ghost_risk."""
+    assessment = assess_ghost_risk(job, age_hours, pool_meta=pool_meta, now=now)
+    return assessment.has_warning, "; ".join(assessment.reasons)
 
 
 def parse_published_datetime(published: str | None) -> datetime | None:
@@ -501,8 +477,12 @@ def score_and_analyze_job(
     base_pts = 28 if matched_labels else 12
     budget_boost = 6 if budget != "Not specified" else 0
     senior_penalty = 15 if SENIOR_PENALTY_RE.search(job.title) else 0
-    ghost_risk, ghost_reason = detect_ghost_risk(job, age_hours, pool_meta=pool_meta, now=now)
-    ghost_penalty = 15 if ghost_risk else 0
+    ghost_assessment: GhostAssessment = assess_ghost_risk(
+        job, age_hours, pool_meta=pool_meta, now=now
+    )
+    ghost_risk = ghost_assessment.has_warning
+    ghost_reason = "; ".join(ghost_assessment.reasons)
+    ghost_penalty = ghost_assessment.penalty
 
     raw_score = (
         base_pts
@@ -542,6 +522,7 @@ def score_and_analyze_job(
         "age_hours": age_hours,
         "freshness_label": freshness_label,
         "ghost_risk": ghost_risk,
+        "ghost_risk_level": ghost_assessment.level,
         "ghost_reason": ghost_reason,
         "darija_summary": darija,
         "custom_pitch": pitch,

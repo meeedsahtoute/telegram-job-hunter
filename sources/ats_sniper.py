@@ -9,7 +9,13 @@ from typing import Any
 
 import httpx
 
-from config import ATS_TIMEOUT, USER_AGENT
+from config import (
+    ATS_ASHBY_SLUGS as DEFAULT_ASHBY_SLUGS,
+    ATS_GREENHOUSE_SLUGS as DEFAULT_GREENHOUSE_SLUGS,
+    ATS_LEVER_SLUGS as DEFAULT_LEVER_SLUGS,
+    ATS_TIMEOUT,
+    USER_AGENT,
+)
 from sources.models import (
     JobListing,
     clean_text,
@@ -18,55 +24,9 @@ from sources.models import (
     make_stable_id,
 )
 
-# Verified active remote-friendly tech company slugs (~40 companies)
-GREENHOUSE_SLUGS: tuple[str, ...] = (
-    "vercel",
-    "cloudflare",
-    "gitlab",
-    "canonical",
-    "planetscale",
-    "tailscale",
-    "grafanalabs",
-    "datadog",
-    "figma",
-    "airtable",
-    "netlify",
-    "mongodb",
-    "cockroachlabs",
-    "fastly",
-    "brex",
-    "discord",
-    "reddit",
-    "coinbase",
-    "twilio",
-    "scaleai",
-)
-
-LEVER_SLUGS: tuple[str, ...] = (
-    "neon",
-    "outreach",
-    "spotify",
-    "binance",
-    "veeva",
-    "palantir",
-)
-
-ASHBY_SLUGS: tuple[str, ...] = (
-    "linear",
-    "replit",
-    "posthog",
-    "modal",
-    "vanta",
-    "supabase",
-    "elevenlabs",
-    "perplexity",
-    "resend",
-    "clerk",
-    "mintlify",
-    "ashby",
-    "cohere",
-    "deepgram",
-)
+GREENHOUSE_SLUGS: tuple[str, ...] = DEFAULT_GREENHOUSE_SLUGS
+LEVER_SLUGS: tuple[str, ...] = DEFAULT_LEVER_SLUGS
+ASHBY_SLUGS: tuple[str, ...] = DEFAULT_ASHBY_SLUGS
 
 DEV_TITLE_RE = re.compile(
     r"\b("
