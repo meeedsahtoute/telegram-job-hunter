@@ -12,8 +12,10 @@ from urllib.parse import quote_plus
 import httpx
 
 from config import (
+    AUTO_APPLY_TIMEOUT_SECONDS,
     BOT_SCAN_INTERVAL_MINUTES,
     FOLLOWUP_DAYS,
+    GMAIL_SYNC_INTERVAL_MINUTES,
     LINKEDIN_TIME_WINDOW,
     MIN_MATCH_SCORE,
     MODE_OPTIONS,
@@ -26,6 +28,7 @@ from core.ai_scorer import (
     generate_outreach_kit,
     infer_remote_eligibility,
 )
+from core.auto_applier import AUTO_APPLY_MANAGER
 from core.cv_generator import (
     generate_tailored_cv_pdf,
     generate_tailored_cv_pdf_async,
@@ -35,6 +38,7 @@ from core.cv_profile import load_master_cv
 from core.db import (
     blacklist_company,
     compute_job_hash,
+    find_job_for_interview,
     get_blacklisted_companies,
     get_blacklisted_company_norms,
     get_due_followups,
@@ -63,9 +67,12 @@ from core.db import (
     update_user_lead_status,
     upsert_job_pool,
 )
+from core.deep_recon import run_deep_recon
 from core.filters import FilterStats, filter_candidates
+from core.gmail_sync import sync_gmail_and_ghosts
 from core.intelligence import deduplicate_jobs_fuzzy, normalize_company
 from core.local_brain import rank_and_analyze_jobs
+from core.voice_interviewer import VOICE_INTERVIEW_MANAGER
 from sources import JobListing, fetch_all_sources
 from sources.ats_sniper import load_watchlist, update_watchlist
 
@@ -245,32 +252,37 @@ def build_lead_keyboard(
     status: str = "sent",
     company: str = "",
 ) -> dict[str, Any]:
-    """Build inline Sniper + One-Click Apply Kit buttons."""
-    row1: list[dict[str, str]] = []
+    """Build inline v5.0.0 Autonomous Sniper + Deep Recon + Voice Copilot buttons."""
+    row_links: list[dict[str, str]] = []
 
     if contact_method == "email" and extracted_email:
-        row1.append(
+        row_links.append(
             {
                 "text": "✉️ Gmail Compose",
                 "url": _gmail_compose_url(extracted_email, title),
             }
         )
     elif contact_method == "reddit_dm" and apply_url.startswith("http"):
-        row1.append({"text": "💬 DM on Reddit", "url": apply_url})
+        row_links.append({"text": "💬 DM on Reddit", "url": apply_url})
     elif contact_method in ("github_issue", "algora_bounty") and apply_url.startswith("http"):
-        row1.append({"text": "💰 Paid Bounty", "url": apply_url})
+        row_links.append({"text": "💰 Paid Bounty", "url": apply_url})
     elif contact_method in ("direct_ats", "Direct ATS (Free)") and apply_url.startswith("http"):
-        row1.append({"text": "🔗 Direct ATS (Free)", "url": apply_url})
+        row_links.append({"text": "🔗 Direct ATS (Free)", "url": apply_url})
     elif apply_url.startswith("http"):
-        row1.append({"text": "🔗 Direct Apply Free", "url": apply_url})
+        row_links.append({"text": "🔗 Direct Apply Free", "url": apply_url})
 
     if listing_url.startswith("http") and (
-        not row1 or row1[0].get("url") != listing_url
+        not row_links or row_links[0].get("url") != listing_url
     ):
-        row1.append({"text": "🔗 Open Post", "url": listing_url})
+        row_links.append({"text": "🔗 Open Post", "url": listing_url})
+    row_links.append({"text": "🎯 Find Recruiter", "url": _recruiter_search_url(company, title)})
 
-    row2 = [
+    row1 = [
         {"text": "📄 Tailor CV (PDF)", "callback_data": f"cv:{job_hash}"},
+        {"text": "⚡ Auto-Fill Form", "callback_data": f"autofill:{job_hash}"},
+    ]
+    row2 = [
+        {"text": "🩻 Deep Recon", "callback_data": f"recon:{job_hash}"},
         {"text": "✉️ Cold Email / DM", "callback_data": f"outreach:{job_hash}"},
     ]
     row3 = [
@@ -278,10 +290,10 @@ def build_lead_keyboard(
             "text": "✅ Applied (Follow-up scheduled)" if status == "applied" else "✅ Mark Applied",
             "callback_data": f"status:applied:{job_hash}",
         },
-        {"text": "🚫 Blacklist Company", "callback_data": f"blacklist:{job_hash}"},
+        {"text": "🎙️ Mock Interview", "callback_data": f"interview:{job_hash}"},
     ]
     row4 = [
-        {"text": "🎯 Find Recruiter", "url": _recruiter_search_url(company, title)},
+        {"text": "🚫 Blacklist Company", "callback_data": f"blacklist:{job_hash}"},
         {
             "text": "⭐ Saved ✓" if status == "saved" else "⭐ Save",
             "callback_data": f"status:saved:{job_hash}",
@@ -289,9 +301,9 @@ def build_lead_keyboard(
     ]
 
     keyboard: list[list[dict[str, str]]] = []
-    if row1:
-        keyboard.append(row1)
-    keyboard.extend([row2, row3, row4])
+    if row_links:
+        keyboard.append(row_links)
+    keyboard.extend([row1, row2, row3, row4])
     return {"inline_keyboard": keyboard}
 
 
@@ -312,7 +324,7 @@ def format_start_dashboard(user: dict[str, Any]) -> str:
         f"🎯 <b>Min Score:</b> <b>{int(user.get('min_score', MIN_MATCH_SCORE))}/100</b> | 🔔 <b>Auto-Alerts:</b> {alerts_str}\n"
         f"🌐 <b>Portfolio:</b> <code>{portfolio}</code>\n\n"
         "<b>Tap your skills &amp; mode below, then press 🚀 Start Hunting Now:</b>\n"
-        "<i>Commands:</i> /scan • /fresh • /direct • /bounties • /saved • /pipeline • /watchlist • /blacklist • /settings • /stats"
+        "<i>Commands:</i> /scan • /fresh • /direct • /bounties • /pipeline • /interview • /syncgmail • /watchlist • /blacklist • /settings"
     )
 
 
@@ -478,7 +490,7 @@ async def send_telegram_document(
     pdf_bytes: bytes,
     caption: str = "",
 ) -> int | None:
-    """Upload an in-memory tailored PDF resume directly to Telegram via sendDocument."""
+    """Upload an in-memory PDF directly to Telegram via sendDocument."""
     url = TELEGRAM_API_BASE.format(token=token, method="sendDocument")
     data: dict[str, Any] = {"chat_id": chat_id}
     if caption:
@@ -495,6 +507,93 @@ async def send_telegram_document(
             return res["result"].get("message_id")
     except Exception as exc:
         print(f"[WARN] Telegram sendDocument error: {exc}")
+    return None
+
+
+async def send_telegram_photo(
+    client: httpx.AsyncClient,
+    token: str,
+    chat_id: str,
+    filename: str,
+    png_bytes: bytes,
+    caption: str = "",
+    reply_markup: dict[str, Any] | None = None,
+) -> int | None:
+    """Upload an in-memory PNG screenshot directly to Telegram via sendPhoto."""
+    import json as _json
+
+    url = TELEGRAM_API_BASE.format(token=token, method="sendPhoto")
+    data: dict[str, Any] = {"chat_id": chat_id}
+    if caption:
+        data["caption"] = caption[:1024]
+        data["parse_mode"] = "HTML"
+    if reply_markup:
+        data["reply_markup"] = _json.dumps(reply_markup)
+    files = {"photo": (filename, png_bytes, "image/png")}
+    try:
+        resp = await client.post(url, data=data, files=files, timeout=30.0)
+        res = resp.json()
+        if not resp.is_success or not res.get("ok"):
+            print(f"[ERROR] Telegram sendPhoto failed ({resp.status_code}): {resp.text[:250]}")
+            return None
+        if isinstance(res.get("result"), dict):
+            return res["result"].get("message_id")
+    except Exception as exc:
+        print(f"[WARN] Telegram sendPhoto error: {exc}")
+    return None
+
+
+async def send_telegram_voice(
+    client: httpx.AsyncClient,
+    token: str,
+    chat_id: str,
+    filename: str,
+    audio_bytes: bytes,
+    caption: str = "",
+    reply_markup: dict[str, Any] | None = None,
+) -> int | None:
+    """Upload an in-memory neural TTS voice note to Telegram via sendVoice."""
+    import json as _json
+
+    url = TELEGRAM_API_BASE.format(token=token, method="sendVoice")
+    data: dict[str, Any] = {"chat_id": chat_id}
+    if caption:
+        data["caption"] = caption[:1024]
+        data["parse_mode"] = "HTML"
+    if reply_markup:
+        data["reply_markup"] = _json.dumps(reply_markup)
+    mime = "audio/ogg" if filename.endswith(".ogg") else "audio/mpeg"
+    files = {"voice": (filename, audio_bytes, mime)}
+    try:
+        resp = await client.post(url, data=data, files=files, timeout=30.0)
+        res = resp.json()
+        if not resp.is_success or not res.get("ok"):
+            print(f"[ERROR] Telegram sendVoice failed ({resp.status_code}): {resp.text[:250]}")
+            return None
+        if isinstance(res.get("result"), dict):
+            return res["result"].get("message_id")
+    except Exception as exc:
+        print(f"[WARN] Telegram sendVoice error: {exc}")
+    return None
+
+
+async def download_telegram_file(
+    client: httpx.AsyncClient,
+    token: str,
+    file_id: str,
+) -> bytes | None:
+    """Download a voice note or file from Telegram servers by file_id."""
+    res = await tg_api(client, token, "getFile", {"file_id": file_id})
+    file_path = str(((res or {}).get("result") or {}).get("file_path") or "").strip()
+    if not file_path:
+        return None
+    dl_url = f"https://api.telegram.org/file/bot{token}/{file_path}"
+    try:
+        resp = await client.get(dl_url, timeout=25.0)
+        if resp.status_code == 200:
+            return resp.content
+    except Exception:
+        pass
     return None
 
 
@@ -523,7 +622,7 @@ def format_followup_message(row: dict[str, Any]) -> str:
 
 
 def format_pipeline_message(chat_id: str) -> str:
-    """Render user's Mini-CRM pipeline: applied jobs, pending follow-ups & company blacklist."""
+    """Render user's Mini-CRM pipeline: interviews, applied, ghosted, follow-ups & blacklist."""
     pipe = get_pipeline_summary(chat_id)
     st = get_stats(chat_id=chat_id)
     applied = pipe["applied_jobs"]
@@ -532,15 +631,33 @@ def format_pipeline_message(chat_id: str) -> str:
 
     lines = [
         "📋 <b>Mini-CRM Pipeline</b>",
-        f"✅ Applied: <b>{st['applied_count']}</b> | ⏰ Pending Follow-ups: <b>{len(pending)}</b> | 🚫 Blacklisted: <b>{len(blacklisted)}</b>\n",
+        (
+            f"🎉 Interviews: <b>{st.get('interview_count', 0)}</b> | "
+            f"✅ Applied: <b>{st['applied_count']}</b> | "
+            f"👻 Ghosted: <b>{st.get('ghosted_count', 0)}</b> | "
+            f"⏰ Follow-ups: <b>{len(pending)}</b> | "
+            f"🚫 Blacklisted: <b>{len(blacklisted)}</b>\n"
+        ),
     ]
     if applied:
-        lines.append("<b>Recent Applied Leads:</b>")
-        for row in applied[:6]:
-            title = html.escape(_truncate(str(row.get("title") or "Role"), 55))
+        lines.append("<b>Tracked Applications:</b>")
+        icon_map = {
+            "interview": "🎉",
+            "applied": "✅",
+            "ghosted": "👻",
+            "rejected": "❌",
+            "scam_flagged": "⚠️",
+        }
+        for row in applied[:8]:
+            title = html.escape(_truncate(str(row.get("title") or "Role"), 50))
+            st_name = str(row.get("status") or "applied")
+            icon = icon_map.get(st_name, "•")
             due = str(row.get("follow_up_due") or "")[:10]
-            flag = "✓ followed up" if row.get("followup_sent") else f"follow-up {due}"
-            lines.append(f"• {title} (<code>{html.escape(flag)}</code>)")
+            if st_name == "applied":
+                flag = "✓ followed up" if row.get("followup_sent") else f"follow-up {due}"
+            else:
+                flag = st_name
+            lines.append(f"{icon} {title} (<code>{html.escape(flag)}</code>)")
     else:
         lines.append("<i>No applied leads tracked yet. Tap ✅ Mark Applied on any job card.</i>")
 
@@ -619,8 +736,10 @@ async def _register_bot_commands(client: httpx.AsyncClient, token: str) -> None:
                 {"command": "direct", "description": "Direct client emails & Reddit DMs only"},
                 {"command": "bounties", "description": "Live paid open-source bounties"},
                 {"command": "saved", "description": "View your bookmarked opportunities"},
-                {"command": "pipeline", "description": "Mini-CRM: applied leads, follow-ups & blacklist"},
+                {"command": "pipeline", "description": "Mini-CRM: interviews, applied, ghosted & blacklist"},
                 {"command": "followups", "description": "Check 5-day applied leads needing follow-up"},
+                {"command": "interview", "description": "Start 4-turn Voice Mock Interview (/interview <job>)"},
+                {"command": "syncgmail", "description": "Sync Gmail replies & mark 30d ghosted apps"},
                 {"command": "watchlist", "description": "Manage Greenhouse/Lever/Ashby company watchlist"},
                 {"command": "blacklist", "description": "Manage blacklisted companies"},
                 {"command": "setprofile", "description": "Set CV profile: Name | Email | Portfolio | GitHub"},
@@ -1000,6 +1119,44 @@ async def _handle_command(
         await send_telegram_message(
             client, token, chat_id, format_stats_message(chat_id), build_onboarding_keyboard(user)
         )
+    elif cmd == "/endinterview":
+        ended = VOICE_INTERVIEW_MANAGER.end_session(chat_id)
+        msg = (
+            "🛑 Mock interview session ended cleanly."
+            if ended
+            else "ℹ️ No active mock interview session."
+        )
+        await send_telegram_message(client, token, chat_id, msg)
+    elif cmd == "/interview":
+        target_job = None
+        if arg:
+            target_job = find_job_for_interview(arg)
+        else:
+            pipe = get_pipeline_summary(chat_id)
+            if pipe["applied_jobs"]:
+                target_job = get_job_for_cv(pipe["applied_jobs"][0]["job_hash"])
+            if not target_job:
+                saved = get_saved_leads(chat_id, limit=1)
+                if saved:
+                    target_job = get_job_for_cv(saved[0]["job_hash"])
+        if not target_job:
+            await send_telegram_message(
+                client,
+                token,
+                chat_id,
+                "⚠️ Usage: <code>/interview &lt;job_id or company&gt;</code>\n"
+                "Or tap <b>🎙️ Mock Interview</b> on any job card!",
+            )
+            return
+        await _start_mock_interview_flow(
+            client, token, chat_id, str(target_job["job_hash"]), target_job, user
+        )
+    elif cmd == "/syncgmail":
+        await send_telegram_message(
+            client, token, chat_id, "📬 Syncing Gmail replies & checking 30-day ghosted roles..."
+        )
+        sync_res = await sync_gmail_and_ghosts(chat_id=chat_id)
+        await _notify_gmail_sync_results(client, token, sync_res, fallback_chat_id=chat_id, verbose=True)
     elif cmd in ("/scan", "/fresh", "/direct", "/bounties"):
         if scan_lock.locked():
             await send_telegram_message(
@@ -1091,6 +1248,174 @@ async def _refresh_lead_card_message(
             ),
         },
     )
+
+
+async def _start_mock_interview_flow(
+    client: httpx.AsyncClient,
+    token: str,
+    chat_id: str,
+    job_hash: str,
+    job_row: dict[str, Any],
+    user: dict[str, Any],
+) -> None:
+    """Start a 4-turn voice mock interview session and deliver Turn 1 voice/text."""
+    sess, question, audio_bytes = await VOICE_INTERVIEW_MANAGER.start_interview(
+        chat_id, job_hash, job_row, user_profile=user
+    )
+    role_disp = html.escape(_truncate(str(job_row.get("title") or "Role"), 75))
+    end_kb = {
+        "inline_keyboard": [
+            [{"text": "🛑 End Interview", "callback_data": f"iv_end:{job_hash}"}]
+        ]
+    }
+    intro_caption = (
+        f"🎙️ <b>Mock Interview Started (Turn 1/{sess.max_turns})</b>\n"
+        f"<i>{role_disp}</i>\n\n"
+        f"<b>Question:</b> {html.escape(question)}\n\n"
+        "<i>Reply with a Telegram Voice Note (English/French) or type your answer!</i>"
+    )
+    if audio_bytes:
+        sent_id = await send_telegram_voice(
+            client,
+            token,
+            chat_id,
+            "interview_q1.mp3",
+            audio_bytes,
+            caption=intro_caption,
+            reply_markup=end_kb,
+        )
+        if sent_id:
+            return
+    await send_telegram_message(client, token, chat_id, intro_caption, reply_markup=end_kb)
+
+
+async def _handle_interview_reply(
+    client: httpx.AsyncClient,
+    token: str,
+    chat_id: str,
+    *,
+    text_answer: str = "",
+    voice_file_id: str = "",
+    voice_mime: str = "audio/ogg",
+) -> None:
+    """Process a candidate voice note or text reply inside an active mock interview."""
+    audio_bytes: bytes | None = None
+    if voice_file_id:
+        await send_telegram_message(client, token, chat_id, "🎧 Analyzing your voice answer...")
+        audio_bytes = await download_telegram_file(client, token, voice_file_id)
+
+    res = await VOICE_INTERVIEW_MANAGER.process_answer(
+        chat_id,
+        text_answer=text_answer,
+        audio_bytes=audio_bytes,
+        audio_mime_type=voice_mime,
+    )
+    if not res:
+        return
+
+    if res.get("completed"):
+        sc = res["scorecard"]
+        fixes = "\n".join(f"{i}. {html.escape(f)}" for i, f in enumerate(sc["actionable_fixes"], start=1))
+        verdict_icon = {"Hire": "🟢", "Lean Hire": "🟡"}.get(sc["verdict"], "🔴")
+        report = (
+            f"🏁 <b>Mock Interview Complete — Scorecard</b>\n\n"
+            f"• <b>Turn {res['turn_completed']} Note:</b> {html.escape(res['feedback'])}\n\n"
+            f"📊 <b>Technical Accuracy:</b> <b>{sc['technical_accuracy']}/10</b>\n"
+            f"🗣️ <b>Communication &amp; Clarity:</b> <b>{sc['communication_clarity']}/10</b>\n"
+            f"⭐ <b>STAR Structure:</b> <b>{sc['star_structure']}/10</b>\n"
+            f"🎯 <b>Verdict:</b> {verdict_icon} <b>{html.escape(sc['verdict'])}</b>\n\n"
+            f"💡 <b>Language / Delivery Coaching:</b>\n{html.escape(sc['language_coaching'])}\n\n"
+            f"🛠️ <b>3 Actionable Fixes:</b>\n{fixes}"
+        )
+        await send_telegram_message(client, token, chat_id, report)
+        return
+
+    end_kb = {
+        "inline_keyboard": [
+            [{"text": "🛑 End Interview", "callback_data": "iv_end:active"}]
+        ]
+    }
+    msg = (
+        f"✅ <b>Turn {res['turn_completed']} Feedback:</b> {html.escape(res['feedback'])}\n"
+        f"<i>Clarity: {html.escape(res['clarity_note'])}</i>\n\n"
+        f"🎙️ <b>Turn {res['next_turn']}/{res['max_turns']} — {html.escape(res['next_topic'])}</b>\n"
+        f"<b>Question:</b> {html.escape(res['next_question'])}"
+    )
+    audio_out = res.get("audio_bytes")
+    if audio_out:
+        sent_id = await send_telegram_voice(
+            client,
+            token,
+            chat_id,
+            f"interview_q{res['next_turn']}.mp3",
+            audio_out,
+            caption=msg,
+            reply_markup=end_kb,
+        )
+        if sent_id:
+            return
+    await send_telegram_message(client, token, chat_id, msg, reply_markup=end_kb)
+
+
+async def _notify_gmail_sync_results(
+    client: httpx.AsyncClient,
+    token: str,
+    sync_res: dict[str, Any],
+    *,
+    fallback_chat_id: str | None = None,
+    verbose: bool = False,
+) -> None:
+    """Push high-priority Telegram alerts for interviews/scams and optionally report summary."""
+    for item in sync_res.get("interviews") or []:
+        cid = str(item.get("chat_id") or fallback_chat_id or "")
+        if not cid:
+            continue
+        j_hash = str(item.get("job_hash") or "")
+        msg = (
+            "🎉 <b>INTERVIEW INVITE DETECTED!</b>\n"
+            f"🏢 <b>Role:</b> {html.escape(_truncate(str(item.get('title') or ''), 100))}\n"
+            f"✉️ <b>From:</b> <code>{html.escape(str(item.get('email_sender') or ''))}</code>\n"
+            f"📌 <b>Subject:</b> {html.escape(str(item.get('email_subject') or ''))}"
+        )
+        kb = {
+            "inline_keyboard": [
+                [{"text": "🎙️ Launch Mock Interview", "callback_data": f"interview:{j_hash}"}]
+            ]
+        }
+        await send_telegram_message(client, token, cid, msg, reply_markup=kb)
+
+    for item in sync_res.get("scams") or []:
+        cid = str(item.get("chat_id") or fallback_chat_id or "")
+        if not cid:
+            continue
+        msg = (
+            "⚠️ <b>POTENTIAL SCAM REPLY FLAGGED</b>\n"
+            f"🏢 <b>Role:</b> {html.escape(_truncate(str(item.get('title') or ''), 100))}\n"
+            f"✉️ <b>From:</b> <code>{html.escape(str(item.get('email_sender') or ''))}</code>\n"
+            f"📌 <b>Subject:</b> {html.escape(str(item.get('email_subject') or ''))}\n"
+            "<i>Do not pay any fees or share sensitive banking details.</i>"
+        )
+        await send_telegram_message(client, token, cid, msg)
+
+    if verbose and fallback_chat_id:
+        if not sync_res.get("enabled"):
+            summary_msg = (
+                "ℹ️ <b>Gmail Auto-Tracker is not configured</b> (set <code>GMAIL_EMAIL</code> and "
+                "<code>GMAIL_APP_PASSWORD</code> in <code>.env</code>).\n"
+                f"👻 Checked 30-day ghosted leads: <b>{len(sync_res.get('ghosted') or [])}</b> marked Ghosted."
+            )
+        elif sync_res.get("error"):
+            summary_msg = f"⚠️ <b>Gmail Sync Error:</b> <code>{html.escape(str(sync_res['error']))}</code>"
+        else:
+            summary_msg = (
+                "📬 <b>Gmail Sync Complete</b>\n"
+                f"• Unread Emails Scanned: <b>{sync_res.get('checked_emails', 0)}</b>\n"
+                f"• 🎉 Interviews: <b>{len(sync_res.get('interviews') or [])}</b> | "
+                f"❌ Rejections: <b>{len(sync_res.get('rejected') or [])}</b> | "
+                f"⚠️ Scams: <b>{len(sync_res.get('scams') or [])}</b>\n"
+                f"• 👻 30d Auto-Ghosted: <b>{len(sync_res.get('ghosted') or [])}</b>"
+            )
+        await send_telegram_message(client, token, fallback_chat_id, summary_msg)
 
 
 async def _handle_callback(
@@ -1264,6 +1589,194 @@ async def _handle_callback(
         await send_telegram_message(client, token, chat_id, outreach_msg)
         return
 
+    if data.startswith("autofill:"):
+        job_hash = data.split(":", 1)[1]
+        job_row = get_job_for_cv(job_hash)
+        if not job_row:
+            await tg_api(
+                client, token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": "Lead not found."}
+            )
+            return
+        await tg_api(
+            client,
+            token,
+            "answerCallbackQuery",
+            {"callback_query_id": cb_id, "text": "⚡ Launching stealth autofill..."},
+        )
+        status_msg_id = await send_telegram_message(
+            client, token, chat_id, "⏳ Opening application form, attaching tailored CV, and filling fields..."
+        )
+        try:
+            user = get_or_create_user(chat_id, username=username, first_name=first_name)
+            sess = await AUTO_APPLY_MANAGER.start_session(chat_id, job_hash, job_row, user_profile=user)
+            if sess.status == "awaiting_confirmation" and sess.screenshot_bytes:
+                filled_summary = ", ".join(f["field"] for f in sess.filled_fields[:8]) or "Form opened"
+                unresolved_note = (
+                    f"\n⚠️ <b>Unresolved Required:</b> <code>{html.escape(', '.join(sess.unresolved_required[:4]))}</code>"
+                    if sess.unresolved_required
+                    else ""
+                )
+                cap = (
+                    f"⚡ <b>Form Pre-Filled — Review Before Submitting</b>\n"
+                    f"• <b>Role:</b> {html.escape(_truncate(str(job_row.get('title') or ''), 70))}\n"
+                    f"• <b>CV Attached:</b> <code>{html.escape(sess.cv_filename)}</code>\n"
+                    f"• <b>Fields Filled ({len(sess.filled_fields)}):</b> <code>{html.escape(_truncate(filled_summary, 180))}</code>"
+                    f"{unresolved_note}\n"
+                    f"<i>Session auto-closes in {AUTO_APPLY_TIMEOUT_SECONDS // 60}m if not confirmed.</i>"
+                )
+                kb = {
+                    "inline_keyboard": [
+                        [
+                            {"text": "🚀 Confirm & Submit", "callback_data": f"af_ok:{job_hash}"},
+                            {"text": "❌ Cancel", "callback_data": f"af_no:{job_hash}"},
+                        ]
+                    ]
+                }
+                await send_telegram_photo(
+                    client, token, chat_id, "autofill_preview.png", sess.screenshot_bytes, caption=cap, reply_markup=kb
+                )
+            elif sess.status == "blocked":
+                note = f"🛑 <b>Auto-Fill Paused (Human Action Needed)</b>\n{html.escape(sess.blocker_reason or '')}"
+                if sess.screenshot_bytes:
+                    await send_telegram_photo(
+                        client, token, chat_id, "autofill_blocked.png", sess.screenshot_bytes, caption=note
+                    )
+                else:
+                    await send_telegram_message(client, token, chat_id, note)
+            else:
+                await send_telegram_message(
+                    client,
+                    token,
+                    chat_id,
+                    f"⚠️ <b>Auto-Fill Stopped Safely:</b> <code>{html.escape(sess.error_message or 'Unknown error')}</code>",
+                )
+        finally:
+            if status_msg_id:
+                await tg_api(client, token, "deleteMessage", {"chat_id": chat_id, "message_id": status_msg_id})
+        return
+
+    if data.startswith("af_ok:"):
+        job_hash = data.split(":", 1)[1]
+        await tg_api(
+            client, token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": "🚀 Submitting application..."}
+        )
+        sess = await AUTO_APPLY_MANAGER.confirm_and_submit(chat_id, job_hash)
+        if not sess:
+            await send_telegram_message(
+                client, token, chat_id, "⏱️ Autofill session expired. Tap ⚡ Auto-Fill Form again to restart."
+            )
+            return
+        if sess.status == "submitted":
+            update_user_lead_status(chat_id, job_hash, "applied")
+            cap = "✅ <b>Application Submitted & Logged!</b> (+5d follow-up scheduled in /pipeline)"
+            if sess.confirmation_screenshot_bytes:
+                await send_telegram_photo(
+                    client, token, chat_id, "autofill_submitted.png", sess.confirmation_screenshot_bytes, caption=cap
+                )
+            else:
+                await send_telegram_message(client, token, chat_id, cap)
+        else:
+            err_note = sess.blocker_reason or sess.error_message or "Could not confirm submission."
+            msg = f"⚠️ <b>Submission Halted:</b> {html.escape(err_note)}"
+            if sess.confirmation_screenshot_bytes:
+                await send_telegram_photo(
+                    client, token, chat_id, "autofill_halt.png", sess.confirmation_screenshot_bytes, caption=msg
+                )
+            else:
+                await send_telegram_message(client, token, chat_id, msg)
+        return
+
+    if data.startswith("af_no:"):
+        job_hash = data.split(":", 1)[1]
+        closed = await AUTO_APPLY_MANAGER.cancel_session(chat_id, job_hash)
+        await tg_api(
+            client,
+            token,
+            "answerCallbackQuery",
+            {"callback_query_id": cb_id, "text": "❌ Cancelled and closed browser." if closed else "Session already closed."},
+        )
+        await send_telegram_message(client, token, chat_id, "❌ Auto-fill cancelled; browser session cleaned up.")
+        return
+
+    if data.startswith("recon:"):
+        job_hash = data.split(":", 1)[1]
+        job_row = get_job_for_cv(job_hash)
+        if not job_row:
+            await tg_api(
+                client, token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": "Lead details not found."}
+            )
+            return
+        await tg_api(
+            client, token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": "🩻 Running Deep Technical Recon..."}
+        )
+        status_msg_id = await send_telegram_message(
+            client, token, chat_id, "🩻 Running Deep Technical Recon & building Quick Wins Audit PDF..."
+        )
+        try:
+            user = get_or_create_user(chat_id, username=username, first_name=first_name)
+            report, audit_pdf, audit_filename = await run_deep_recon(job_row, user_profile=user)
+            stack_str = html.escape(", ".join(report.stack_signals) or "Not exposed")
+            missing_hdrs = html.escape(", ".join(report.security_headers_missing) or "None")
+            emails_str = html.escape(", ".join(report.discovered_emails) or "None listed")
+            gh_line = (
+                f"🐙 <b>GitHub:</b> <code>{html.escape(report.github_org)}</code> ({len(report.github_repos)} repos, {len(report.github_issues)} open issues)\n"
+                if report.github_org
+                else "🐙 <b>GitHub:</b> No public org matched\n"
+            )
+            mx_txt = "Valid MX ✅" if report.mx_valid else ("No MX ❌" if report.mx_valid is False else "Unknown")
+            briefing = (
+                f"🩻 <b>Deep Technical Recon — {html.escape(report.company)}</b> (<code>{html.escape(report.domain)}</code>)\n"
+                f"• <b>Stack Signals:</b> <code>{stack_str}</code>\n"
+                f"• <b>HTTP / TTFB:</b> <code>{report.http_status or 'N/A'}</code> | <code>{report.ttfb_ms or 'N/A'} ms</code>\n"
+                f"• <b>Missing Security Headers:</b> <code>{missing_hdrs}</code>\n"
+                f"{gh_line}"
+                f"• <b>HR / Public Emails:</b> <code>{emails_str}</code> (<code>{mx_txt}</code>)\n\n"
+                "✉️ <b>Proof-of-Work Cold Email (tap to copy):</b>\n"
+                f"<pre>Subject: {html.escape(report.cold_email_subject)}\n\n{html.escape(report.cold_email_body)}</pre>\n\n"
+                f"💬 <b>Proof-of-Work LinkedIn DM ({len(report.linkedin_dm)}/300 chars):</b>\n"
+                f"<pre>{html.escape(report.linkedin_dm)}</pre>"
+            )
+            await send_telegram_message(client, token, chat_id, briefing)
+            await send_telegram_document(
+                client,
+                token,
+                chat_id,
+                audit_filename,
+                audit_pdf,
+                caption=f"📑 <b>1-Page Quick Wins Audit</b> for <b>{html.escape(report.company)}</b>",
+            )
+        finally:
+            if status_msg_id:
+                await tg_api(client, token, "deleteMessage", {"chat_id": chat_id, "message_id": status_msg_id})
+        return
+
+    if data.startswith("interview:"):
+        job_hash = data.split(":", 1)[1]
+        job_row = get_job_for_cv(job_hash)
+        if not job_row:
+            await tg_api(
+                client, token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": "Lead details not found."}
+            )
+            return
+        await tg_api(
+            client, token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": "🎙️ Starting Mock Interview..."}
+        )
+        user = get_or_create_user(chat_id, username=username, first_name=first_name)
+        await _start_mock_interview_flow(client, token, chat_id, job_hash, job_row, user)
+        return
+
+    if data.startswith("iv_end:"):
+        ended = VOICE_INTERVIEW_MANAGER.end_session(chat_id)
+        await tg_api(
+            client,
+            token,
+            "answerCallbackQuery",
+            {"callback_query_id": cb_id, "text": "🛑 Mock interview ended." if ended else "Interview already ended."},
+        )
+        if ended:
+            await send_telegram_message(client, token, chat_id, "🛑 Mock interview session ended cleanly.")
+        return
+
     if data.startswith("blacklist:"):
         job_hash = data.split(":", 1)[1]
         job_row = get_job_for_cv(job_hash)
@@ -1365,11 +1878,22 @@ async def run_polling_bot() -> None:
             except Exception as exc:
                 print(f"[WARN] Periodic follow-up error: {exc}")
 
+    async def periodic_gmail_sync() -> None:
+        while True:
+            await asyncio.sleep(GMAIL_SYNC_INTERVAL_MINUTES * 60)
+            try:
+                async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as g_client:
+                    sync_res = await sync_gmail_and_ghosts()
+                    await _notify_gmail_sync_results(g_client, token, sync_res, verbose=False)
+            except Exception as exc:
+                print(f"[WARN] Periodic Gmail sync error: {exc}")
+
     async with httpx.AsyncClient(timeout=40.0) as client:
         await _register_bot_commands(client, token)
-        print("[BOT] Multi-User Telegram Sniper online (zero external API keys).")
+        print("[BOT] Multi-User Telegram Sniper v5.0.0 online.")
         bg_task = asyncio.create_task(periodic_scanner())
         followup_task = asyncio.create_task(periodic_followups())
+        gmail_task = asyncio.create_task(periodic_gmail_sync())
         offset = 0
 
         try:
@@ -1397,21 +1921,34 @@ async def run_polling_bot() -> None:
                         msg = upd["message"]
                         chat_id = str((msg.get("chat") or {}).get("id") or "")
                         text = str(msg.get("text") or "").strip()
-                        if not chat_id or not text.startswith("/"):
+                        voice = msg.get("voice")
+                        if not chat_id:
                             continue
-                        from_user = msg.get("from") or {}
-                        await _handle_command(
-                            client,
-                            token,
-                            chat_id,
-                            text,
-                            scan_lock,
-                            username=str(from_user.get("username") or ""),
-                            first_name=str(from_user.get("first_name") or ""),
-                        )
+                        if text.startswith("/"):
+                            from_user = msg.get("from") or {}
+                            await _handle_command(
+                                client,
+                                token,
+                                chat_id,
+                                text,
+                                scan_lock,
+                                username=str(from_user.get("username") or ""),
+                                first_name=str(from_user.get("first_name") or ""),
+                            )
+                        elif VOICE_INTERVIEW_MANAGER.get_session(chat_id) and (voice or text):
+                            await _handle_interview_reply(
+                                client,
+                                token,
+                                chat_id,
+                                text_answer=text,
+                                voice_file_id=str((voice or {}).get("file_id") or ""),
+                                voice_mime=str((voice or {}).get("mime_type") or "audio/ogg"),
+                            )
         finally:
             bg_task.cancel()
             followup_task.cancel()
+            gmail_task.cancel()
+            await AUTO_APPLY_MANAGER.close_all()
 
 
 async def send_test_dashboard() -> bool:

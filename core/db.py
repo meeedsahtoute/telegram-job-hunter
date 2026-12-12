@@ -198,6 +198,7 @@ def _create_tables(conn: sqlite3.Connection) -> None:
             "missing_skills_json": "TEXT DEFAULT '[]'",
             "salary_extracted": "TEXT DEFAULT ''",
             "remote_eligibility": "TEXT DEFAULT ''",
+            "gmail_status_note": "TEXT DEFAULT ''",
         },
     )
 
@@ -848,23 +849,152 @@ def get_pipeline_summary(
             for r in conn.execute(
                 """
                 SELECT ul.job_hash, ul.score, ul.applied_at, ul.follow_up_due, ul.followup_sent,
-                       j.title, j.company, j.source, j.url
+                       ul.status, ul.gmail_status_note, j.title, j.company, j.source, j.url
                 FROM user_leads ul
                 JOIN jobs j ON j.job_hash = ul.job_hash
-                WHERE ul.chat_id = ? AND ul.status = 'applied'
-                ORDER BY ul.applied_at DESC
-                LIMIT 15
+                WHERE ul.chat_id = ? AND ul.status IN ('applied', 'interview', 'ghosted', 'rejected', 'scam_flagged')
+                ORDER BY ul.updated_at DESC
+                LIMIT 20
                 """,
                 (cid,),
             ).fetchall()
         ]
-    pending_followups = [r for r in applied_rows if not int(r.get("followup_sent") or 0)]
+    active_applied = [r for r in applied_rows if r.get("status") == "applied"]
+    interviews = [r for r in applied_rows if r.get("status") == "interview"]
+    ghosted = [r for r in applied_rows if r.get("status") == "ghosted"]
+    pending_followups = [r for r in active_applied if not int(r.get("followup_sent") or 0)]
     blacklisted = get_blacklisted_companies(cid, db_path=db_path)
     return {
         "applied_jobs": applied_rows,
+        "active_applied": active_applied,
+        "interviews": interviews,
+        "ghosted_jobs": ghosted,
         "pending_followups": pending_followups,
         "blacklisted_companies": blacklisted,
     }
+
+
+def get_applied_leads_for_sync(
+    chat_id: str | None = None, db_path: Path = DB_PATH
+) -> list[dict[str, Any]]:
+    """Return applied leads with company & timestamp for Gmail IMAP matching and 30d ghosting."""
+    init_db(db_path)
+    with _connect(db_path) as conn:
+        query = """
+            SELECT ul.*, j.source, j.title, j.url, j.apply_url, j.company,
+                   j.contact_method, j.contact_value
+            FROM user_leads ul
+            JOIN jobs j ON j.job_hash = ul.job_hash
+            WHERE ul.status = 'applied'
+        """
+        params: list[Any] = []
+        if chat_id:
+            query += " AND ul.chat_id = ?"
+            params.append(str(chat_id))
+        query += " ORDER BY ul.applied_at DESC LIMIT 100"
+        rows = conn.execute(query, params).fetchall()
+        return [dict(r) for r in rows]
+
+
+def update_lead_crm_outcome(
+    chat_id: str,
+    job_hash: str,
+    status: str,
+    note: str = "",
+    db_path: Path = DB_PATH,
+) -> dict[str, Any] | None:
+    """Update a lead's CRM outcome ('interview', 'rejected', 'ghosted', 'scam_flagged')."""
+    init_db(db_path)
+    now = _utc_now()
+    with _connect(db_path) as conn:
+        conn.execute(
+            """
+            UPDATE user_leads
+            SET status = ?, gmail_status_note = ?, updated_at = ?
+            WHERE chat_id = ? AND job_hash = ?
+            """,
+            (status, note[:240], now, str(chat_id), job_hash),
+        )
+        conn.commit()
+        row = conn.execute(
+            """
+            SELECT ul.*, j.source, j.title, j.url, j.apply_url, j.company
+            FROM user_leads ul
+            JOIN jobs j ON j.job_hash = ul.job_hash
+            WHERE ul.chat_id = ? AND ul.job_hash = ?
+            """,
+            (str(chat_id), job_hash),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def mark_stale_applied_as_ghosted(
+    chat_id: str | None = None,
+    days: int = 30,
+    now: datetime | None = None,
+    db_path: Path = DB_PATH,
+) -> list[dict[str, Any]]:
+    """Auto-mark applied leads with no reply after `days` (default 30) as 'ghosted'."""
+    init_db(db_path)
+    ref = now or datetime.now(timezone.utc)
+    cutoff = (ref - timedelta(days=days)).isoformat()
+    now_iso = ref.isoformat()
+    with _connect(db_path) as conn:
+        query = """
+            SELECT ul.chat_id, ul.job_hash, ul.applied_at, j.title, j.company
+            FROM user_leads ul
+            JOIN jobs j ON j.job_hash = ul.job_hash
+            WHERE ul.status = 'applied'
+              AND COALESCE(ul.applied_at, '') != ''
+              AND ul.applied_at <= ?
+        """
+        params: list[Any] = [cutoff]
+        if chat_id:
+            query += " AND ul.chat_id = ?"
+            params.append(str(chat_id))
+        stale = [dict(r) for r in conn.execute(query, params).fetchall()]
+        for item in stale:
+            conn.execute(
+                """
+                UPDATE user_leads
+                SET status = 'ghosted',
+                    gmail_status_note = 'No reply after 30d',
+                    updated_at = ?
+                WHERE chat_id = ? AND job_hash = ?
+                """,
+                (now_iso, item["chat_id"], item["job_hash"]),
+            )
+        conn.commit()
+        return stale
+
+
+def find_job_for_interview(
+    query: str, db_path: Path = DB_PATH
+) -> dict[str, Any] | None:
+    """Resolve a job_hash, job_id, or company/title query for /interview."""
+    init_db(db_path)
+    q = (query or "").strip()
+    if not q:
+        return None
+    with _connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM jobs WHERE job_hash = ? OR job_id = ? LIMIT 1",
+            (q, q),
+        ).fetchone()
+        if not row:
+            like = f"%{q}%"
+            row = conn.execute(
+                "SELECT * FROM jobs WHERE title LIKE ? OR company LIKE ? ORDER BY updated_at DESC LIMIT 1",
+                (like, like),
+            ).fetchone()
+        if not row:
+            return None
+        data = dict(row)
+        try:
+            data["tags"] = json.loads(data.get("raw_tags") or "[]")
+        except json.JSONDecodeError:
+            data["tags"] = []
+        return data
 
 
 def mark_followup_sent(chat_id: str, job_hash: str, db_path: Path = DB_PATH) -> None:
@@ -938,6 +1068,9 @@ def get_stats(chat_id: str | None = None, db_path: Path = DB_PATH) -> dict[str, 
         "leads_sent": metrics.get("leads_sent", 0),
         "ghost_flagged": metrics.get("ghost_flagged", 0),
         "applied_count": by_status.get("applied", 0),
+        "interview_count": by_status.get("interview", 0),
+        "rejected_count": by_status.get("rejected", 0),
+        "ghosted_count": by_status.get("ghosted", 0),
         "saved_count": by_status.get("saved", 0),
         "skipped_count": by_status.get("skipped", 0),
         "sent_count": by_status.get("sent", 0),

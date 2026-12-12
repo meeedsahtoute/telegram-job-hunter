@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import copy
 import json
 import re
@@ -98,6 +99,63 @@ class GeminiFlashProvider:
 
         payload: dict[str, Any] = {
             "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": gen_cfg,
+        }
+        if system_instruction:
+            payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
+
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                resp = await client.post(url, json=payload)
+                if resp.status_code != 200:
+                    return None
+                data = resp.json()
+        except Exception:
+            return None
+
+        try:
+            candidates = data.get("candidates") or []
+            parts = ((candidates[0].get("content") or {}).get("parts")) or []
+            raw_text = "".join(str(p.get("text") or "") for p in parts)
+            return _parse_json_object(raw_text)
+        except (IndexError, AttributeError, TypeError):
+            return None
+
+    async def generate_json_with_audio(
+        self,
+        prompt: str,
+        audio_bytes: bytes,
+        *,
+        mime_type: str = "audio/ogg",
+        system_instruction: str = "",
+        response_schema: dict[str, Any] | None = None,
+        timeout: float = 25.0,
+    ) -> dict[str, Any] | None:
+        """Send inline audio bytes + prompt directly to Gemini Flash multimodal API."""
+        if not self.api_key or not audio_bytes:
+            return None
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{self.model}:generateContent?key={self.api_key}"
+        )
+        gen_cfg: dict[str, Any] = {
+            "temperature": 0.25,
+            "responseMimeType": "application/json",
+        }
+        if response_schema:
+            gen_cfg["responseSchema"] = response_schema
+
+        b64_audio = base64.b64encode(audio_bytes).decode("ascii")
+        payload: dict[str, Any] = {
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        {"inlineData": {"mimeType": mime_type, "data": b64_audio}},
+                        {"text": prompt},
+                    ],
+                }
+            ],
             "generationConfig": gen_cfg,
         }
         if system_instruction:

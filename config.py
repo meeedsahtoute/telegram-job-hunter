@@ -12,7 +12,7 @@ try:
 except ImportError:
     pass
 
-VERSION = "4.0.0"
+VERSION = "5.0.0"
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 SEEN_JOBS_PATH = DATA_DIR / "seen_jobs.json"
@@ -31,6 +31,8 @@ MASTER_CV_PATH = _resolve_repo_path("MASTER_CV_PATH", "master_cv.json")
 COMPANIES_WATCHLIST_PATH = _resolve_repo_path(
     "COMPANIES_WATCHLIST_PATH", "companies_watchlist.json"
 )
+APPLY_ANSWERS_PATH = _resolve_repo_path("APPLY_ANSWERS_PATH", "apply_answers.json")
+COMMON_QA_PATH = _resolve_repo_path("COMMON_QA_PATH", "common_qa.md")
 
 MAX_SEEN_IDS = 4000
 MAX_DESCRIPTION_CHARS = 3500
@@ -176,6 +178,16 @@ OPENAI_BASE_URL = (
     or "https://api.openai.com/v1"
 )
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
+
+# v5.0.0 Semi-Auto ATS Form Filler, Voice Mock Interviewer & Gmail IMAP Tracker
+AUTO_APPLY_TIMEOUT_SECONDS = max(60, _int_env("AUTO_APPLY_TIMEOUT_SECONDS", 300))
+VOICE_INTERVIEW_VOICE = (
+    os.getenv("VOICE_INTERVIEW_VOICE", "en-US-AndrewNeural").strip()
+    or "en-US-AndrewNeural"
+)
+GMAIL_EMAIL = os.getenv("GMAIL_EMAIL", "").strip()
+GMAIL_APP_PASSWORD = os.getenv("GMAIL_APP_PASSWORD", "").strip()
+GMAIL_SYNC_INTERVAL_MINUTES = max(5, _int_env("GMAIL_SYNC_INTERVAL_MINUTES", 15))
 
 # Selectable skill tracks for multi-user /start onboarding
 SKILL_OPTIONS: list[tuple[str, str]] = [

@@ -10,4 +10,10 @@ __pycache__/
 data/*.db
 data/*.db-*
 data/seen_jobs.json
+apply_answers.json
 CV_*.pdf
+Quick_Wins_Audit_*.pdf
+tmp_*.png
+tmp_*.ogg
+tmp_*.mp3
+temp/
