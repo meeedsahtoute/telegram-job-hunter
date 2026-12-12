@@ -12,11 +12,25 @@ try:
 except ImportError:
     pass
 
-VERSION = "3.0.0"
+VERSION = "4.0.0"
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 SEEN_JOBS_PATH = DATA_DIR / "seen_jobs.json"
 DB_PATH = DATA_DIR / "jobs.db"
+
+
+def _resolve_repo_path(env_name: str, default_name: str) -> Path:
+    raw = os.getenv(env_name, "").strip()
+    if not raw:
+        return BASE_DIR / default_name
+    p = Path(raw)
+    return p if p.is_absolute() else BASE_DIR / p
+
+
+MASTER_CV_PATH = _resolve_repo_path("MASTER_CV_PATH", "master_cv.json")
+COMPANIES_WATCHLIST_PATH = _resolve_repo_path(
+    "COMPANIES_WATCHLIST_PATH", "companies_watchlist.json"
+)
 
 MAX_SEEN_IDS = 4000
 MAX_DESCRIPTION_CHARS = 3500
@@ -132,8 +146,36 @@ def _int_env(name: str, default: int) -> int:
         return default
 
 
-MIN_MATCH_SCORE = max(0, min(100, _int_env("MIN_MATCH_SCORE", 65)))
+MIN_MATCH_SCORE = max(0, min(100, _int_env("MIN_MATCH_SCORE", 70)))
 BOT_SCAN_INTERVAL_MINUTES = max(5, _int_env("BOT_SCAN_INTERVAL_MINUTES", 30))
+
+# First-Hour Sniper & AI Scorer settings
+LINKEDIN_TIME_WINDOW = os.getenv("LINKEDIN_TIME_WINDOW", "r3600").strip() or "r3600"
+LINKEDIN_KEYWORDS: tuple[str, ...] = _csv_env(
+    "LINKEDIN_KEYWORDS",
+    (
+        "Next.js Developer",
+        "Laravel PHP Developer",
+        "Python Automation Engineer",
+        "Full Stack TypeScript",
+    ),
+)
+
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "gemini").strip().lower() or "gemini"
+AI_SCORING_ENABLED = os.getenv("AI_SCORING_ENABLED", "true").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
+OPENAI_BASE_URL = (
+    os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").strip().rstrip("/")
+    or "https://api.openai.com/v1"
+)
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
 
 # Selectable skill tracks for multi-user /start onboarding
 SKILL_OPTIONS: list[tuple[str, str]] = [

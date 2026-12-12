@@ -14,15 +14,28 @@ import httpx
 from config import (
     BOT_SCAN_INTERVAL_MINUTES,
     FOLLOWUP_DAYS,
+    LINKEDIN_TIME_WINDOW,
+    MIN_MATCH_SCORE,
     MODE_OPTIONS,
     PORTFOLIO_URL,
     REQUEST_TIMEOUT,
     SKILL_OPTIONS,
 )
-from core.cv_generator import generate_tailored_cv_pdf, inspect_cv_adaptation
+from core.ai_scorer import (
+    enrich_ranked_with_ai,
+    generate_outreach_kit,
+    infer_remote_eligibility,
+)
+from core.cv_generator import (
+    generate_tailored_cv_pdf,
+    generate_tailored_cv_pdf_async,
+    inspect_cv_adaptation,
+)
+from core.cv_profile import load_master_cv
 from core.db import (
     blacklist_company,
     compute_job_hash,
+    get_blacklisted_companies,
     get_blacklisted_company_norms,
     get_due_followups,
     get_job_for_cv,
@@ -37,13 +50,16 @@ from core.db import (
     list_alert_users,
     mark_followup_sent,
     record_user_lead,
+    set_user_linkedin_window,
     set_user_min_score,
     set_user_mode,
     set_user_portfolio,
     set_user_profile,
     sync_seen_json,
+    toggle_user_ai_enabled,
     toggle_user_alerts,
     toggle_user_skill,
+    unblacklist_company,
     update_user_lead_status,
     upsert_job_pool,
 )
@@ -51,6 +67,7 @@ from core.filters import FilterStats, filter_candidates
 from core.intelligence import deduplicate_jobs_fuzzy, normalize_company
 from core.local_brain import rank_and_analyze_jobs
 from sources import JobListing, fetch_all_sources
+from sources.ats_sniper import load_watchlist, update_watchlist
 
 TELEGRAM_API_BASE = "https://api.telegram.org/bot{token}/{method}"
 MAX_TELEGRAM_TEXT_LEN = 3900
@@ -121,65 +138,100 @@ def format_lead_message(
     analysis: dict[str, Any],
     status_label: str | None = None,
 ) -> str:
-    """Format an HTML lead card with score, freshness, ghost risk, Darija & copyable pitch."""
+    """Format a scannable HTML Sniper job card with metrics, AI verdict, and ghost risk."""
     score = int(analysis.get("match_score", 0))
-    freshness = html.escape(str(analysis.get("freshness_label") or "Recent"))
+    posted_ago = html.escape(
+        str(job.get("posted_ago") or analysis.get("freshness_label") or "Recent")
+    )
     source = html.escape(str(job.get("source") or "Unknown"))
     contact_method = str(
         analysis.get("contact_method") or job.get("contact_method") or "direct_apply"
     )
     contact_label = html.escape(_contact_badge(contact_method))
-    title = html.escape(_truncate(str(job.get("title") or "Untitled"), 190))
-    budget = html.escape(
-        _truncate(str(analysis.get("budget") or job.get("budget") or "Not specified"), 90)
+
+    raw_title = str(job.get("title") or "Untitled")
+    company = str(job.get("company") or job.get("author") or "").strip()
+    if company and raw_title.lower().endswith(f" - {company.lower()}"):
+        clean_title = raw_title[: -len(company) - 3].strip()
+    else:
+        clean_title = raw_title
+    title = html.escape(_truncate(clean_title, 160))
+    company_disp = html.escape(company) if company else ""
+
+    location = str(job.get("location") or "").strip()
+    remote_tag = str(
+        analysis.get("remote_eligibility") or infer_remote_eligibility(job) or ""
+    ).strip()
+    loc_parts = [p for p in (location, remote_tag if remote_tag and remote_tag.lower() not in location.lower() else "") if p]
+    loc_line = html.escape(" • ".join(loc_parts)) if loc_parts else "Remote"
+
+    salary = str(
+        analysis.get("salary_extracted") or analysis.get("budget") or job.get("budget") or ""
+    ).strip()
+    if salary == "Not specified":
+        salary = ""
+
+    applicant_count = job.get("applicant_count")
+    low_comp = bool(job.get("low_competition")) or (
+        isinstance(applicant_count, int) and applicant_count < 10
     )
+
     email = str(
         analysis.get("extracted_email") or job.get("extracted_email") or ""
     ).strip()
-    darija = html.escape(_truncate(str(analysis.get("darija_summary") or ""), 450))
-    pitch = html.escape(_truncate(str(analysis.get("custom_pitch") or ""), 1150))
+    fit_summary = html.escape(_truncate(str(analysis.get("fit_summary") or ""), 240))
+    missing_raw = analysis.get("missing_skills") or []
+    missing_str = html.escape(
+        ", ".join(str(m) for m in missing_raw[:3] if str(m).strip())
+    )
 
     banner = {
         "applied": "✅ <b>STATUS: APPLIED (5d follow-up scheduled)</b>\n",
         "saved": "⭐ <b>STATUS: SAVED</b>\n",
         "skipped": "❌ <b>STATUS: SKIPPED</b>\n",
-        "blacklisted": "🚫 <b>COMPANY BLACKLISTED</b>\n",
+        "blacklisted": "🚫 <b>COMPANY BLACKLISTED (Removed from future scans)</b>\n",
     }.get(status_label or "", "")
 
+    # Header
+    header = f"<b>{title}</b>" + (f" — <b>{company_disp}</b>" if company_disp else "")
     lines = [
-        banner + f"<b>{html.escape(_score_badge(score))}</b> | ⚡ <code>{freshness}</code> | <code>{source}</code>",
-        f"{contact_label}",
+        banner + header,
+        f"📍 <code>{loc_line}</code> | <code>{source}</code> | {contact_label}",
     ]
+
+    # Metrics line
+    metrics_parts = [
+        f"<b>{html.escape(_score_badge(score))}</b>",
+        f"⏱️ <code>{posted_ago}</code>",
+    ]
+    if applicant_count is not None:
+        comp_badge = " 🔥 <b>Low Competition</b>" if low_comp else ""
+        metrics_parts.append(f"👥 <code>{applicant_count} applicants</code>{comp_badge}")
+    elif low_comp:
+        metrics_parts.append("🔥 <b>Low Competition</b>")
+    if salary:
+        metrics_parts.append(f"💰 <code>{html.escape(_truncate(salary, 45))}</code>")
+    lines.append(" | ".join(metrics_parts))
+
+    # Ghost Risk
     ghost_level = str(
         analysis.get("ghost_risk_level")
         or ("Medium" if analysis.get("ghost_risk") else "Low")
     )
     ghost_reason = str(analysis.get("ghost_reason") or "")
     lines.append(_ghost_badge(ghost_level, ghost_reason))
-    lines.append(f"<b>{title}</b>")
-    if budget and budget != "Not specified":
-        lines.append(f"💰 <b>Budget:</b> {budget}")
+
+    # AI Verdict
+    if fit_summary:
+        lines.append(f"🤖 <b>AI Fit:</b> {fit_summary}")
+    if missing_str:
+        lines.append(f"🧩 <b>Missing Skills:</b> <code>{missing_str}</code>")
     if email:
         lines.append(f"✉️ <b>Direct Email:</b> <code>{html.escape(email)}</code>")
-    if darija:
-        lines.extend(["", f"🇲🇦 <b>Darija:</b>\n{darija}"])
-    if pitch:
-        lines.extend(
-            [
-                "",
-                "📋 <b>Tailored Pitch (tap to copy):</b>",
-                f"<pre>{pitch}</pre>",
-            ]
-        )
 
     msg = "\n".join(lines)
-    if len(msg) > MAX_TELEGRAM_TEXT_LEN and pitch:
-        overflow = len(msg) - MAX_TELEGRAM_TEXT_LEN + 30
-        trimmed = html.escape(
-            _truncate(str(analysis.get("custom_pitch") or ""), max(200, 1200 - overflow))
-        )
-        lines[-1] = f"<pre>{trimmed}</pre>"
-        msg = "\n".join(lines)
+    if len(msg) > MAX_TELEGRAM_TEXT_LEN:
+        msg = msg[: MAX_TELEGRAM_TEXT_LEN - 3] + "..."
     return msg
 
 
@@ -193,7 +245,7 @@ def build_lead_keyboard(
     status: str = "sent",
     company: str = "",
 ) -> dict[str, Any]:
-    """Build inline CRM action buttons (CV, Recruiter Sniper, Applied, Blacklist)."""
+    """Build inline Sniper + One-Click Apply Kit buttons."""
     row1: list[dict[str, str]] = []
 
     if contact_method == "email" and extracted_email:
@@ -218,24 +270,21 @@ def build_lead_keyboard(
         row1.append({"text": "🔗 Open Post", "url": listing_url})
 
     row2 = [
-        {"text": "📄 Tailored CV", "callback_data": f"cv:{job_hash}"},
-        {"text": "🎯 Find Recruiter", "url": _recruiter_search_url(company, title)},
+        {"text": "📄 Tailor CV (PDF)", "callback_data": f"cv:{job_hash}"},
+        {"text": "✉️ Cold Email / DM", "callback_data": f"outreach:{job_hash}"},
     ]
     row3 = [
         {
             "text": "✅ Applied (Follow-up scheduled)" if status == "applied" else "✅ Mark Applied",
             "callback_data": f"status:applied:{job_hash}",
         },
+        {"text": "🚫 Blacklist Company", "callback_data": f"blacklist:{job_hash}"},
+    ]
+    row4 = [
+        {"text": "🎯 Find Recruiter", "url": _recruiter_search_url(company, title)},
         {
             "text": "⭐ Saved ✓" if status == "saved" else "⭐ Save",
             "callback_data": f"status:saved:{job_hash}",
-        },
-    ]
-    row4 = [
-        {"text": "🚫 Blacklist Company", "callback_data": f"blacklist:{job_hash}"},
-        {
-            "text": "❌ Skipped" if status == "skipped" else "❌ Skip",
-            "callback_data": f"status:skipped:{job_hash}",
         },
     ]
 
@@ -260,10 +309,10 @@ def format_start_dashboard(user: dict[str, Any]) -> str:
         "<i>100% Free Direct Clients, Founder Emails &amp; Paid Bounties — Zero Paywalls, Zero API Keys.</i>\n\n"
         f"🛠️ <b>Your Stack:</b> <code>{html.escape(skills_str)}</code>\n"
         f"📡 <b>Scan Mode:</b> {html.escape(mode_str)}\n"
-        f"🎯 <b>Min Score:</b> <b>{int(user.get('min_score', 65))}/100</b> | 🔔 <b>Auto-Alerts:</b> {alerts_str}\n"
+        f"🎯 <b>Min Score:</b> <b>{int(user.get('min_score', MIN_MATCH_SCORE))}/100</b> | 🔔 <b>Auto-Alerts:</b> {alerts_str}\n"
         f"🌐 <b>Portfolio:</b> <code>{portfolio}</code>\n\n"
         "<b>Tap your skills &amp; mode below, then press 🚀 Start Hunting Now:</b>\n"
-        "<i>Commands:</i> /scan • /fresh • /direct • /bounties • /saved • /pipeline • /followups • /settings • /stats"
+        "<i>Commands:</i> /scan • /fresh • /direct • /bounties • /saved • /pipeline • /watchlist • /blacklist • /settings • /stats"
     )
 
 
@@ -309,30 +358,48 @@ def build_onboarding_keyboard(user: dict[str, Any]) -> dict[str, Any]:
 
 def format_settings_message(user: dict[str, Any]) -> str:
     alerts_str = "ON ✅" if user.get("alerts_enabled", True) else "OFF 🔕"
+    ai_str = "ON 🤖" if user.get("ai_enabled", True) else "OFF (Local Fallback)"
+    win_map = {"r3600": "1h (First-Hour Sniper)", "r21600": "6h", "r86400": "24h"}
+    win_str = win_map.get(str(user.get("linkedin_window") or LINKEDIN_TIME_WINDOW), "1h")
     portfolio = html.escape(str(user.get("portfolio_url") or PORTFOLIO_URL))
     return (
         "⚙️ <b>Sniper Settings</b>\n\n"
         f"🔔 <b>Periodic Auto-Alerts:</b> {alerts_str}\n"
-        f"🎯 <b>Minimum Match Score:</b> <b>{int(user.get('min_score', 65))}/100</b>\n"
+        f"🤖 <b>AI Quick Filter (Gemini):</b> {ai_str}\n"
+        f"🎯 <b>Minimum Match Score:</b> <b>{int(user.get('min_score', MIN_MATCH_SCORE))}/100</b>\n"
+        f"⏱️ <b>LinkedIn Sniper Window:</b> <code>{html.escape(win_str)}</code>\n"
         f"🌐 <b>Pitch Portfolio Link:</b> <code>{portfolio}</code>\n\n"
-        "Update your CV/Pitch profile anytime:\n"
+        "Quick commands:\n"
+        "<code>/settings 75</code> — set exact min score (40–95)\n"
         "<code>/setportfolio https://your-portfolio.dev</code>\n"
         "<code>/setprofile Name | Email | Portfolio | GitHub</code>"
     )
 
 
 def build_settings_keyboard(user: dict[str, Any]) -> dict[str, Any]:
-    alerts_label = "🔔 Alerts: ON (Tap to Mute)" if user.get("alerts_enabled", True) else "🔕 Alerts: OFF (Tap to Enable)"
-    min_score = int(user.get("min_score", 65))
+    alerts_label = "🔔 Alerts: ON" if user.get("alerts_enabled", True) else "🔕 Alerts: OFF"
+    ai_label = "🤖 AI Filter: ON" if user.get("ai_enabled", True) else "🤖 AI Filter: OFF"
+    min_score = int(user.get("min_score", MIN_MATCH_SCORE))
+    win = str(user.get("linkedin_window") or LINKEDIN_TIME_WINDOW)
     return {
         "inline_keyboard": [
-            [{"text": alerts_label, "callback_data": "cfg:toggle_alerts"}],
+            [
+                {"text": alerts_label, "callback_data": "cfg:toggle_alerts"},
+                {"text": ai_label, "callback_data": "cfg:toggle_ai"},
+            ],
             [
                 {
                     "text": f"{'✅ ' if min_score == s else ''}Score {s}+",
                     "callback_data": f"cfg:score:{s}",
                 }
-                for s in (55, 65, 75, 85)
+                for s in (60, 70, 80, 85)
+            ],
+            [
+                {
+                    "text": f"{'✅ ' if win == w else ''}{lbl}",
+                    "callback_data": f"cfg:win:{w}",
+                }
+                for w, lbl in (("r3600", "LI 1h"), ("r21600", "LI 6h"), ("r86400", "LI 24h"))
             ],
             [
                 {"text": "🛠️ Edit Skills", "callback_data": "cmd:start"},
@@ -554,8 +621,10 @@ async def _register_bot_commands(client: httpx.AsyncClient, token: str) -> None:
                 {"command": "saved", "description": "View your bookmarked opportunities"},
                 {"command": "pipeline", "description": "Mini-CRM: applied leads, follow-ups & blacklist"},
                 {"command": "followups", "description": "Check 5-day applied leads needing follow-up"},
+                {"command": "watchlist", "description": "Manage Greenhouse/Lever/Ashby company watchlist"},
+                {"command": "blacklist", "description": "Manage blacklisted companies"},
                 {"command": "setprofile", "description": "Set CV profile: Name | Email | Portfolio | GitHub"},
-                {"command": "settings", "description": "Configure alerts, min score & portfolio"},
+                {"command": "settings", "description": "Configure alerts, AI filter, min score & window"},
                 {"command": "stats", "description": "Personal & global sniper radar stats"},
             ]
         },
@@ -570,11 +639,23 @@ async def run_scan_cycle(
     direct_only: bool = False,
     notify: bool = True,
 ) -> dict[str, Any]:
-    """Fetch 12+ free sources -> filter + X-Ray + fuzzy dedup -> LocalBrain + Ghost score -> Telegram."""
+    """Fetch 12+ free sources -> filter + X-Ray + fuzzy dedup -> AI/Local scoring + Ghost -> Telegram."""
     init_db()
+    if target_chat_id:
+        users = [get_or_create_user(target_chat_id)]
+        li_window = str(users[0].get("linkedin_window") or LINKEDIN_TIME_WINDOW)
+    else:
+        users = list_alert_users()
+        if not users:
+            default_cid = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+            if default_cid:
+                users = [get_or_create_user(default_cid)]
+        li_window = LINKEDIN_TIME_WINDOW
+
     all_jobs: list[JobListing] = await fetch_all_sources(
         bounties_only=bounties_only,
         fresh_only=fresh_only,
+        linkedin_time_window=li_window,
     )
     increment_metric("total_scanned", len(all_jobs))
 
@@ -590,15 +671,6 @@ async def run_scan_cycle(
         "non_dev_filtered", fstats.role_blacklisted + fstats.geo_locked + fstats.off_stack
     )
     ghost_history = get_pool_ghost_history(kept)
-
-    if target_chat_id:
-        users = [get_or_create_user(target_chat_id)]
-    else:
-        users = list_alert_users()
-        if not users:
-            default_cid = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-            if default_cid:
-                users = [get_or_create_user(default_cid)]
 
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     total_sent = 0
@@ -622,14 +694,22 @@ async def run_scan_cycle(
             effective_direct = direct_only or (
                 user.get("mode") == "direct" and not bounties_only
             )
+            min_score = int(user.get("min_score") or MIN_MATCH_SCORE)
 
             ranked = rank_and_analyze_jobs(
                 unseen,
                 user_skills=user.get("skills"),
                 portfolio_url=str(user.get("portfolio_url") or PORTFOLIO_URL),
-                min_score=int(user.get("min_score") or 65),
+                min_score=min_score,
                 ghost_history=ghost_history,
             )
+            if user.get("ai_enabled", True):
+                user_cv = load_master_cv(user_profile=user)
+                await enrich_ranked_with_ai(
+                    ranked,
+                    min_score=min_score,
+                    master_cv=user_cv,
+                )
             evaluated_count = max(evaluated_count, len(ranked))
 
             user_sent = 0
@@ -771,9 +851,91 @@ async def _handle_command(
             client, token, chat_id, format_start_dashboard(user), build_onboarding_keyboard(user)
         )
     elif cmd == "/settings":
+        if arg.isdigit():
+            user = set_user_min_score(chat_id, int(arg))
         await send_telegram_message(
             client, token, chat_id, format_settings_message(user), build_settings_keyboard(user)
         )
+    elif cmd == "/blacklist":
+        sub = arg.split(maxsplit=1)
+        action = sub[0].lower() if sub else ""
+        target = sub[1].strip() if len(sub) > 1 else ""
+        if action == "add" and target:
+            norm = blacklist_company(chat_id, target)
+            await send_telegram_message(
+                client,
+                token,
+                chat_id,
+                f"🚫 Added <b>{html.escape(target)}</b> (<code>{html.escape(norm)}</code>) to your company blacklist.",
+            )
+        elif action in ("remove", "rm", "del") and target:
+            removed = unblacklist_company(chat_id, target)
+            msg = (
+                f"✅ Removed <b>{html.escape(target)}</b> from your blacklist."
+                if removed
+                else f"ℹ️ <b>{html.escape(target)}</b> was not in your blacklist."
+            )
+            await send_telegram_message(client, token, chat_id, msg)
+        else:
+            bl = get_blacklisted_companies(chat_id)
+            if bl:
+                items = "\n".join(f"• <code>{html.escape(b['company_display'])}</code>" for b in bl[:25])
+                text = (
+                    f"🚫 <b>Company Blacklist ({len(bl)})</b>\n{items}\n\n"
+                    "Manage:\n<code>/blacklist add CompanyName</code>\n<code>/blacklist remove CompanyName</code>"
+                )
+            else:
+                text = (
+                    "🚫 <b>Company Blacklist is empty.</b>\n"
+                    "Tap <b>🚫 Blacklist Company</b> on any job card, or run:\n"
+                    "<code>/blacklist add CompanyName</code>"
+                )
+            await send_telegram_message(client, token, chat_id, text)
+    elif cmd == "/watchlist":
+        parts_wl = arg.split()
+        if len(parts_wl) >= 3 and parts_wl[0].lower() in ("add", "remove", "rm", "del"):
+            act = "add" if parts_wl[0].lower() == "add" else "remove"
+            platform, slug = parts_wl[1].lower(), parts_wl[2].lower()
+            changed, wl = update_watchlist(platform, slug, action=act)
+            if platform not in ("greenhouse", "lever", "ashby"):
+                await send_telegram_message(
+                    client,
+                    token,
+                    chat_id,
+                    "⚠️ Platform must be <code>greenhouse</code>, <code>lever</code>, or <code>ashby</code>.\n"
+                    "Example: <code>/watchlist add greenhouse stripe</code>",
+                )
+            elif changed:
+                verb = "Added" if act == "add" else "Removed"
+                await send_telegram_message(
+                    client,
+                    token,
+                    chat_id,
+                    f"✅ {verb} <code>{html.escape(slug)}</code> ({html.escape(platform)}) in <code>companies_watchlist.json</code>.",
+                )
+            else:
+                await send_telegram_message(
+                    client,
+                    token,
+                    chat_id,
+                    f"ℹ️ No change for <code>{html.escape(slug)}</code> on <code>{html.escape(platform)}</code>.",
+                )
+        else:
+            wl = load_watchlist()
+            lines = ["🏢 <b>Direct ATS Company Watchlist</b>\n"]
+            for plat in ("greenhouse", "lever", "ashby"):
+                slugs = wl.get(plat) or ()
+                preview = ", ".join(slugs[:12]) + ("..." if len(slugs) > 12 else "")
+                lines.append(
+                    f"• <b>{plat.title()} ({len(slugs)}):</b> <code>{html.escape(preview or 'none')}</code>"
+                )
+            lines.extend(
+                [
+                    "",
+                    "Manage live:\n<code>/watchlist add greenhouse stripe</code>\n<code>/watchlist remove lever outreach</code>",
+                ]
+            )
+            await send_telegram_message(client, token, chat_id, "\n".join(lines))
     elif cmd == "/setportfolio":
         if not arg.startswith(("http://", "https://")):
             await send_telegram_message(
@@ -865,6 +1027,72 @@ async def _handle_command(
         )
 
 
+async def _refresh_lead_card_message(
+    client: httpx.AsyncClient,
+    token: str,
+    chat_id: str,
+    msg_id: int | None,
+    job_hash: str,
+    lead: dict[str, Any] | None,
+    *,
+    status_label: str,
+    keyboard_status: str,
+    fallback_company: str = "",
+) -> None:
+    if not lead or not msg_id:
+        return
+    contact_method = str(lead.get("contact_method") or "direct_apply")
+    contact_val = str(lead.get("contact_value") or "")
+    extracted_email = contact_val if contact_method == "email" and "@" in contact_val else None
+    analysis = {
+        "match_score": lead.get("score", 0),
+        "contact_method": contact_method,
+        "extracted_email": extracted_email,
+        "budget": lead.get("budget", "Not specified"),
+        "salary_extracted": lead.get("salary_extracted") or None,
+        "remote_eligibility": lead.get("remote_eligibility") or "",
+        "fit_summary": lead.get("fit_summary") or "",
+        "missing_skills": lead.get("missing_skills") or [],
+        "freshness_label": lead.get("posted_ago") or "Tracked",
+        "darija_summary": lead.get("darija_summary", ""),
+        "custom_pitch": lead.get("custom_pitch", ""),
+    }
+    job_dict = {
+        "source": lead.get("source", ""),
+        "title": lead.get("title", ""),
+        "company": lead.get("company") or fallback_company,
+        "location": lead.get("location") or "",
+        "applicant_count": lead.get("applicant_count"),
+        "low_competition": bool(lead.get("low_competition")),
+        "posted_ago": lead.get("posted_ago") or "",
+        "budget": lead.get("budget", ""),
+        "contact_method": contact_method,
+        "extracted_email": extracted_email,
+    }
+    await tg_api(
+        client,
+        token,
+        "editMessageText",
+        {
+            "chat_id": chat_id,
+            "message_id": msg_id,
+            "text": format_lead_message(job_dict, analysis, status_label=status_label),
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+            "reply_markup": build_lead_keyboard(
+                job_hash=job_hash,
+                title=str(lead.get("title") or ""),
+                listing_url=str(lead.get("url") or ""),
+                apply_url=str(lead.get("apply_url") or ""),
+                contact_method=contact_method,
+                extracted_email=extracted_email,
+                status=keyboard_status,
+                company=str(lead.get("company") or fallback_company),
+            ),
+        },
+    )
+
+
 async def _handle_callback(
     client: httpx.AsyncClient,
     token: str,
@@ -936,8 +1164,12 @@ async def _handle_callback(
         parts = data.split(":")
         if parts[1] == "toggle_alerts":
             user = toggle_user_alerts(chat_id)
+        elif parts[1] == "toggle_ai":
+            user = toggle_user_ai_enabled(chat_id)
         elif parts[1] == "score" and len(parts) == 3 and parts[2].isdigit():
             user = set_user_min_score(chat_id, int(parts[2]))
+        elif parts[1] == "win" and len(parts) == 3:
+            user = set_user_linkedin_window(chat_id, parts[2])
         else:
             user = get_or_create_user(chat_id)
         await tg_api(client, token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": "Settings saved!"})
@@ -972,24 +1204,64 @@ async def _handle_callback(
             client,
             token,
             "answerCallbackQuery",
-            {"callback_query_id": cb_id, "text": "Generating tailored 1-page ATS CV..."},
+            {"callback_query_id": cb_id, "text": "⏳ Tailoring ATS CV..."},
+        )
+        status_msg_id = await send_telegram_message(
+            client, token, chat_id, "⏳ Tailoring ATS CV..."
+        )
+        try:
+            user = get_or_create_user(chat_id, username=username, first_name=first_name)
+            pdf_bytes, meta = await generate_tailored_cv_pdf_async(job_row, user)
+            filename = meta["filename"]
+            matched_str = ", ".join(meta.get("matched_skills") or []) or "Core Stack"
+            top_proj = str(meta.get("top_project") or "Portfolio").split(" - ", 1)[0]
+            caption = (
+                f"📄 <b>Tailored ATS CV Ready</b> (<code>{html.escape(filename)}</code>)\n"
+                f"• Focus: <code>{html.escape(str(meta.get('headline') or ''))}</code>\n"
+                f"• Prioritized Skills: <code>{html.escape(matched_str)}</code>\n"
+                f"• Top Project: <b>{html.escape(top_proj)}</b>"
+            )
+            await send_telegram_document(client, token, chat_id, filename, pdf_bytes, caption)
+        finally:
+            if status_msg_id:
+                await tg_api(
+                    client,
+                    token,
+                    "deleteMessage",
+                    {"chat_id": chat_id, "message_id": status_msg_id},
+                )
+        return
+
+    if data.startswith("outreach:"):
+        job_hash = data.split(":", 1)[1]
+        job_row = get_job_for_cv(job_hash)
+        if not job_row:
+            await tg_api(
+                client,
+                token,
+                "answerCallbackQuery",
+                {"callback_query_id": cb_id, "text": "Lead details not found."},
+            )
+            return
+        await tg_api(
+            client,
+            token,
+            "answerCallbackQuery",
+            {"callback_query_id": cb_id, "text": "✉️ Crafting Cold Email & LinkedIn DM..."},
         )
         user = get_or_create_user(chat_id, username=username, first_name=first_name)
-        plan = inspect_cv_adaptation(job_row, user)
-        pdf_bytes = generate_tailored_cv_pdf(job_row, user)
-        safe_name = re.sub(r"[^A-Za-z0-9]+", "_", user.get("full_name") or "Resume").strip("_")
-        company_or_role = str(job_row.get("company") or job_row.get("title") or "Role")[:28]
-        safe_role = re.sub(r"[^A-Za-z0-9]+", "_", company_or_role).strip("_") or "Role"
-        filename = f"{safe_name}_CV_{safe_role}.pdf"
-        matched_str = ", ".join(plan["matched_skills"]) or "Core Stack"
-        top_proj = plan["ordered_projects"][0]["name"].split(" - ", 1)[0]
-        caption = (
-            f"📄 <b>Tailored CV Ready</b>\n"
-            f"• Focus: <code>{html.escape(plan['headline'])}</code>\n"
-            f"• Prioritized Skills: <code>{html.escape(matched_str)}</code>\n"
-            f"• Top Project: <b>{html.escape(top_proj)}</b>"
+        master_cv = load_master_cv(user_profile=user)
+        kit = await generate_outreach_kit(job_row, master_cv=master_cv)
+        role_title = html.escape(_truncate(str(job_row.get("title") or "Role"), 80))
+        dm_len = len(kit["linkedin_dm"])
+        outreach_msg = (
+            f"✉️ <b>One-Click Outreach Kit</b> — <i>{role_title}</i>\n\n"
+            "<b>1. Cold Email (tap to copy):</b>\n"
+            f"<pre>Subject: {html.escape(kit['email_subject'])}\n\n{html.escape(kit['cold_email'])}</pre>\n\n"
+            f"<b>2. LinkedIn DM ({dm_len}/300 chars — tap to copy):</b>\n"
+            f"<pre>{html.escape(kit['linkedin_dm'])}</pre>"
         )
-        await send_telegram_document(client, token, chat_id, filename, pdf_bytes, caption)
+        await send_telegram_message(client, token, chat_id, outreach_msg)
         return
 
     if data.startswith("blacklist:"):
@@ -1014,48 +1286,17 @@ async def _handle_callback(
             "answerCallbackQuery",
             {"callback_query_id": cb_id, "text": f"🚫 Blacklisted {comp_name}!"},
         )
-        if lead and msg_id:
-            contact_method = str(lead.get("contact_method") or "direct_apply")
-            contact_val = str(lead.get("contact_value") or "")
-            extracted_email = contact_val if contact_method == "email" and "@" in contact_val else None
-            analysis = {
-                "match_score": lead.get("score", 0),
-                "contact_method": contact_method,
-                "extracted_email": extracted_email,
-                "budget": lead.get("budget", "Not specified"),
-                "freshness_label": "Tracked",
-                "darija_summary": lead.get("darija_summary", ""),
-                "custom_pitch": lead.get("custom_pitch", ""),
-            }
-            job_dict = {
-                "source": lead.get("source", ""),
-                "title": lead.get("title", ""),
-                "budget": lead.get("budget", ""),
-                "contact_method": contact_method,
-                "extracted_email": extracted_email,
-            }
-            await tg_api(
-                client,
-                token,
-                "editMessageText",
-                {
-                    "chat_id": chat_id,
-                    "message_id": msg_id,
-                    "text": format_lead_message(job_dict, analysis, status_label="blacklisted"),
-                    "parse_mode": "HTML",
-                    "disable_web_page_preview": True,
-                    "reply_markup": build_lead_keyboard(
-                        job_hash=job_hash,
-                        title=str(lead.get("title") or ""),
-                        listing_url=str(lead.get("url") or ""),
-                        apply_url=str(lead.get("apply_url") or ""),
-                        contact_method=contact_method,
-                        extracted_email=extracted_email,
-                        status="skipped",
-                        company=str(lead.get("company") or comp_name),
-                    ),
-                },
-            )
+        await _refresh_lead_card_message(
+            client,
+            token,
+            chat_id,
+            msg_id,
+            job_hash,
+            lead,
+            status_label="blacklisted",
+            keyboard_status="skipped",
+            fallback_company=comp_name,
+        )
         return
 
     if data.startswith("status:"):
@@ -1075,48 +1316,16 @@ async def _handle_callback(
             "answerCallbackQuery",
             {"callback_query_id": cb_id, "text": toast},
         )
-        if lead and msg_id:
-            contact_method = str(lead.get("contact_method") or "direct_apply")
-            contact_val = str(lead.get("contact_value") or "")
-            extracted_email = contact_val if contact_method == "email" and "@" in contact_val else None
-            analysis = {
-                "match_score": lead.get("score", 0),
-                "contact_method": contact_method,
-                "extracted_email": extracted_email,
-                "budget": lead.get("budget", "Not specified"),
-                "freshness_label": "Tracked",
-                "darija_summary": lead.get("darija_summary", ""),
-                "custom_pitch": lead.get("custom_pitch", ""),
-            }
-            job_dict = {
-                "source": lead.get("source", ""),
-                "title": lead.get("title", ""),
-                "budget": lead.get("budget", ""),
-                "contact_method": contact_method,
-                "extracted_email": extracted_email,
-            }
-            await tg_api(
-                client,
-                token,
-                "editMessageText",
-                {
-                    "chat_id": chat_id,
-                    "message_id": msg_id,
-                    "text": format_lead_message(job_dict, analysis, status_label=new_status),
-                    "parse_mode": "HTML",
-                    "disable_web_page_preview": True,
-                    "reply_markup": build_lead_keyboard(
-                        job_hash=job_hash,
-                        title=str(lead.get("title") or ""),
-                        listing_url=str(lead.get("url") or ""),
-                        apply_url=str(lead.get("apply_url") or ""),
-                        contact_method=contact_method,
-                        extracted_email=extracted_email,
-                        status=new_status,
-                        company=str(lead.get("company") or ""),
-                    ),
-                },
-            )
+        await _refresh_lead_card_message(
+            client,
+            token,
+            chat_id,
+            msg_id,
+            job_hash,
+            lead,
+            status_label=new_status,
+            keyboard_status=new_status,
+        )
         return
 
     await tg_api(client, token, "answerCallbackQuery", {"callback_query_id": cb_id})

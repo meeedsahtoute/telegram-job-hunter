@@ -74,7 +74,7 @@ def _create_tables(conn: sqlite3.Connection) -> None:
             first_name TEXT DEFAULT '',
             skills_json TEXT NOT NULL,
             mode TEXT NOT NULL DEFAULT 'all',
-            min_score INTEGER NOT NULL DEFAULT 65,
+            min_score INTEGER NOT NULL DEFAULT 70,
             portfolio_url TEXT NOT NULL,
             alerts_enabled INTEGER NOT NULL DEFAULT 1,
             full_name TEXT DEFAULT '',
@@ -82,6 +82,8 @@ def _create_tables(conn: sqlite3.Connection) -> None:
             email TEXT DEFAULT '',
             github_url TEXT DEFAULT '',
             linkedin_url TEXT DEFAULT '',
+            linkedin_window TEXT DEFAULT 'r3600',
+            ai_enabled INTEGER NOT NULL DEFAULT 1,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         )
@@ -107,6 +109,10 @@ def _create_tables(conn: sqlite3.Connection) -> None:
             first_seen_at TEXT DEFAULT '',
             seen_count INTEGER NOT NULL DEFAULT 1,
             fingerprint TEXT DEFAULT '',
+            location TEXT DEFAULT '',
+            applicant_count INTEGER,
+            low_competition INTEGER NOT NULL DEFAULT 0,
+            posted_ago TEXT DEFAULT '',
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         )
@@ -125,6 +131,10 @@ def _create_tables(conn: sqlite3.Connection) -> None:
             applied_at TEXT DEFAULT '',
             follow_up_due TEXT DEFAULT '',
             followup_sent INTEGER NOT NULL DEFAULT 0,
+            fit_summary TEXT DEFAULT '',
+            missing_skills_json TEXT DEFAULT '[]',
+            salary_extracted TEXT DEFAULT '',
+            remote_eligibility TEXT DEFAULT '',
             updated_at TEXT NOT NULL,
             PRIMARY KEY (chat_id, job_hash)
         )
@@ -160,6 +170,8 @@ def _create_tables(conn: sqlite3.Connection) -> None:
             "email": "TEXT DEFAULT ''",
             "github_url": "TEXT DEFAULT ''",
             "linkedin_url": "TEXT DEFAULT ''",
+            "linkedin_window": "TEXT DEFAULT 'r3600'",
+            "ai_enabled": "INTEGER NOT NULL DEFAULT 1",
         },
     )
     _ensure_columns(
@@ -169,6 +181,10 @@ def _create_tables(conn: sqlite3.Connection) -> None:
             "first_seen_at": "TEXT DEFAULT ''",
             "seen_count": "INTEGER NOT NULL DEFAULT 1",
             "fingerprint": "TEXT DEFAULT ''",
+            "location": "TEXT DEFAULT ''",
+            "applicant_count": "INTEGER",
+            "low_competition": "INTEGER NOT NULL DEFAULT 0",
+            "posted_ago": "TEXT DEFAULT ''",
         },
     )
     _ensure_columns(
@@ -178,6 +194,10 @@ def _create_tables(conn: sqlite3.Connection) -> None:
             "applied_at": "TEXT DEFAULT ''",
             "follow_up_due": "TEXT DEFAULT ''",
             "followup_sent": "INTEGER NOT NULL DEFAULT 0",
+            "fit_summary": "TEXT DEFAULT ''",
+            "missing_skills_json": "TEXT DEFAULT '[]'",
+            "salary_extracted": "TEXT DEFAULT ''",
+            "remote_eligibility": "TEXT DEFAULT ''",
         },
     )
 
@@ -284,6 +304,8 @@ def _row_to_user(row: sqlite3.Row) -> dict[str, Any]:
         skills = list(DEFAULT_USER_SKILLS)
     data["skills"] = skills
     data["alerts_enabled"] = bool(data.get("alerts_enabled", 1))
+    data["ai_enabled"] = bool(data.get("ai_enabled", 1))
+    data["linkedin_window"] = str(data.get("linkedin_window") or "r3600")
     data["full_name"] = data.get("full_name") or OWNER_PROFILE["full_name"]
     data["location"] = data.get("location") or OWNER_PROFILE["location"]
     data["email"] = data.get("email") or OWNER_PROFILE["email"]
@@ -447,6 +469,32 @@ def set_user_min_score(chat_id: str, min_score: int, db_path: Path = DB_PATH) ->
     return get_or_create_user(chat_id, db_path=db_path)
 
 
+def toggle_user_ai_enabled(chat_id: str, db_path: Path = DB_PATH) -> dict[str, Any]:
+    user = get_or_create_user(chat_id, db_path=db_path)
+    next_val = 0 if user.get("ai_enabled", True) else 1
+    with _connect(db_path) as conn:
+        conn.execute(
+            "UPDATE users SET ai_enabled = ?, updated_at = ? WHERE chat_id = ?",
+            (next_val, _utc_now(), str(chat_id)),
+        )
+        conn.commit()
+    return get_or_create_user(chat_id, db_path=db_path)
+
+
+def set_user_linkedin_window(
+    chat_id: str, window: str, db_path: Path = DB_PATH
+) -> dict[str, Any]:
+    get_or_create_user(chat_id, db_path=db_path)
+    clean_win = window if window in ("r3600", "r21600", "r86400") else "r3600"
+    with _connect(db_path) as conn:
+        conn.execute(
+            "UPDATE users SET linkedin_window = ?, updated_at = ? WHERE chat_id = ?",
+            (clean_win, _utc_now(), str(chat_id)),
+        )
+        conn.commit()
+    return get_or_create_user(chat_id, db_path=db_path)
+
+
 def upsert_job_pool(
     job: JobListing, status: str = "active", db_path: Path = DB_PATH
 ) -> str:
@@ -465,17 +513,23 @@ def upsert_job_pool(
                 job_hash, job_id, source, title, url, apply_url, company,
                 contact_method, contact_value, budget, posted_at, raw_tags,
                 description, status, first_seen_at, seen_count, fingerprint,
+                location, applicant_count, low_competition, posted_ago,
                 created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(job_hash) DO UPDATE SET
                 apply_url = excluded.apply_url,
                 contact_method = excluded.contact_method,
                 contact_value = CASE WHEN excluded.contact_value != '' THEN excluded.contact_value ELSE jobs.contact_value END,
                 budget = CASE WHEN excluded.budget != '' THEN excluded.budget ELSE jobs.budget END,
+                description = CASE WHEN length(excluded.description) > length(COALESCE(jobs.description, '')) THEN excluded.description ELSE jobs.description END,
                 status = CASE WHEN jobs.status = 'active' THEN excluded.status ELSE jobs.status END,
                 seen_count = COALESCE(jobs.seen_count, 1) + 1,
                 fingerprint = COALESCE(NULLIF(jobs.fingerprint, ''), excluded.fingerprint),
                 first_seen_at = COALESCE(NULLIF(jobs.first_seen_at, ''), excluded.first_seen_at),
+                location = COALESCE(NULLIF(excluded.location, ''), jobs.location),
+                applicant_count = COALESCE(excluded.applicant_count, jobs.applicant_count),
+                low_competition = MAX(COALESCE(jobs.low_competition, 0), excluded.low_competition),
+                posted_ago = COALESCE(NULLIF(excluded.posted_ago, ''), jobs.posted_ago),
                 updated_at = excluded.updated_at
             """,
             (
@@ -495,6 +549,10 @@ def upsert_job_pool(
                 status,
                 now,
                 fp,
+                job.location or "",
+                job.applicant_count,
+                1 if job.low_competition else 0,
+                job.posted_ago or "",
                 now,
                 now,
             ),
@@ -577,23 +635,26 @@ def record_user_lead(
     analysis: dict[str, Any],
     status: str = "sent",
     telegram_message_id: int | None = None,
+    now_dt: datetime | None = None,
     db_path: Path = DB_PATH,
 ) -> str:
     j_hash = upsert_job_pool(job, status="active", db_path=db_path)
-    now_dt = datetime.now(timezone.utc)
-    now = now_dt.isoformat()
+    ref_dt = now_dt or datetime.now(timezone.utc)
+    now = ref_dt.isoformat()
     applied_at = now if status == "applied" else ""
     follow_up_due = (
-        (now_dt + timedelta(days=FOLLOWUP_DAYS)).isoformat() if status == "applied" else ""
+        (ref_dt + timedelta(days=FOLLOWUP_DAYS)).isoformat() if status == "applied" else ""
     )
+    missing_json = json.dumps(list(analysis.get("missing_skills") or []))
     with _connect(db_path) as conn:
         conn.execute(
             """
             INSERT INTO user_leads(
                 chat_id, job_hash, status, score, darija_summary,
                 custom_pitch, telegram_message_id, applied_at, follow_up_due,
-                followup_sent, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                followup_sent, fit_summary, missing_skills_json, salary_extracted,
+                remote_eligibility, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
             ON CONFLICT(chat_id, job_hash) DO UPDATE SET
                 status = excluded.status,
                 score = excluded.score,
@@ -602,6 +663,10 @@ def record_user_lead(
                 telegram_message_id = COALESCE(excluded.telegram_message_id, user_leads.telegram_message_id),
                 applied_at = CASE WHEN excluded.status = 'applied' AND COALESCE(user_leads.applied_at, '') = '' THEN excluded.applied_at ELSE user_leads.applied_at END,
                 follow_up_due = CASE WHEN excluded.status = 'applied' AND COALESCE(user_leads.follow_up_due, '') = '' THEN excluded.follow_up_due ELSE user_leads.follow_up_due END,
+                fit_summary = excluded.fit_summary,
+                missing_skills_json = excluded.missing_skills_json,
+                salary_extracted = excluded.salary_extracted,
+                remote_eligibility = excluded.remote_eligibility,
                 updated_at = excluded.updated_at
             """,
             (
@@ -614,6 +679,10 @@ def record_user_lead(
                 telegram_message_id,
                 applied_at,
                 follow_up_due,
+                str(analysis.get("fit_summary") or ""),
+                missing_json,
+                str(analysis.get("salary_extracted") or ""),
+                str(analysis.get("remote_eligibility") or ""),
                 now,
             ),
         )
@@ -622,14 +691,18 @@ def record_user_lead(
 
 
 def update_user_lead_status(
-    chat_id: str, job_hash: str, status: str, db_path: Path = DB_PATH
+    chat_id: str,
+    job_hash: str,
+    status: str,
+    now_dt: datetime | None = None,
+    db_path: Path = DB_PATH,
 ) -> dict[str, Any] | None:
     """Update lead status ('applied', 'saved', 'skipped') and schedule +5d follow_up_due."""
     init_db(db_path)
     cid = str(chat_id)
-    now_dt = datetime.now(timezone.utc)
-    now = now_dt.isoformat()
-    follow_up_due = (now_dt + timedelta(days=FOLLOWUP_DAYS)).isoformat()
+    ref_dt = now_dt or datetime.now(timezone.utc)
+    now = ref_dt.isoformat()
+    follow_up_due = (ref_dt + timedelta(days=FOLLOWUP_DAYS)).isoformat()
     with _connect(db_path) as conn:
         if status == "applied":
             conn.execute(
@@ -652,14 +725,22 @@ def update_user_lead_status(
         row = conn.execute(
             """
             SELECT ul.*, j.source, j.title, j.url, j.apply_url, j.company,
-                   j.contact_method, j.contact_value, j.budget, j.posted_at
+                   j.contact_method, j.contact_value, j.budget, j.posted_at,
+                   j.location, j.applicant_count, j.low_competition, j.posted_ago
             FROM user_leads ul
             JOIN jobs j ON j.job_hash = ul.job_hash
             WHERE ul.chat_id = ? AND ul.job_hash = ?
             """,
             (cid, job_hash),
         ).fetchone()
-        return dict(row) if row else None
+        if not row:
+            return None
+        data = dict(row)
+        try:
+            data["missing_skills"] = json.loads(data.get("missing_skills_json") or "[]")
+        except json.JSONDecodeError:
+            data["missing_skills"] = []
+        return data
 
 
 def get_due_followups(
@@ -736,6 +817,23 @@ def get_blacklisted_company_norms(
     chat_id: str, db_path: Path = DB_PATH
 ) -> set[str]:
     return {r["company_norm"] for r in get_blacklisted_companies(chat_id, db_path=db_path)}
+
+
+def unblacklist_company(
+    chat_id: str, company_name: str, db_path: Path = DB_PATH
+) -> bool:
+    """Remove a company from the user's blacklist."""
+    init_db(db_path)
+    norm = normalize_company(company_name)
+    if not norm:
+        return False
+    with _connect(db_path) as conn:
+        cur = conn.execute(
+            "DELETE FROM blacklisted_companies WHERE chat_id = ? AND company_norm = ?",
+            (str(chat_id), norm),
+        )
+        conn.commit()
+        return cur.rowcount > 0
 
 
 def get_pipeline_summary(

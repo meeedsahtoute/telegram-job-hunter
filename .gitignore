@@ -3,6 +3,11 @@ __pycache__/
 .venv/
 *.pyc
 .pytest_cache/
+*.db
+*.db-*
+*.sqlite
+*.sqlite*
 data/*.db
 data/*.db-*
 data/seen_jobs.json
+CV_*.pdf

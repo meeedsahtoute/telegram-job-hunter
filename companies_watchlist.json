@@ -1,0 +1,48 @@
+{
+  "greenhouse": [
+    "vercel",
+    "cloudflare",
+    "gitlab",
+    "canonical",
+    "planetscale",
+    "tailscale",
+    "grafanalabs",
+    "datadog",
+    "figma",
+    "airtable",
+    "netlify",
+    "mongodb",
+    "cockroachlabs",
+    "fastly",
+    "brex",
+    "discord",
+    "reddit",
+    "coinbase",
+    "twilio",
+    "scaleai"
+  ],
+  "lever": [
+    "neon",
+    "outreach",
+    "spotify",
+    "binance",
+    "veeva",
+    "palantir"
+  ],
+  "ashby": [
+    "linear",
+    "replit",
+    "posthog",
+    "modal",
+    "vanta",
+    "supabase",
+    "elevenlabs",
+    "perplexity",
+    "resend",
+    "clerk",
+    "mintlify",
+    "ashby",
+    "cohere",
+    "deepgram"
+  ]
+}

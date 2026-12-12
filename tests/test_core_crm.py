@@ -96,7 +96,7 @@ def test_mini_crm_recruiter_sniper_applied_5d_and_blacklist(tmp_path):
     j_hash = record_user_lead("555", job, ev, status="sent", db_path=db_path)
 
     # Mark applied -> schedules +5d follow_up_due and updates keyboard button
-    applied = update_user_lead_status("555", j_hash, "applied", db_path=db_path)
+    applied = update_user_lead_status("555", j_hash, "applied", now_dt=now, db_path=db_path)
     assert applied and applied["follow_up_due"]
 
     kb_new = build_lead_keyboard(j_hash, job.title, job.url, job.apply_url, "Direct ATS (Free)", None, status="sent", company="Vercel")
@@ -104,7 +104,8 @@ def test_mini_crm_recruiter_sniper_applied_5d_and_blacklist(tmp_path):
     assert "🎯 Find Recruiter" in str(kb_new)
     assert "linkedin.com/search/results/people/" in str(kb_new)
     assert "🚫 Blacklist Company" in str(kb_new)
-    assert "📄 Tailored CV" in str(kb_new)
+    assert "📄 Tailor CV (PDF)" in str(kb_new)
+    assert "✉️ Cold Email / DM" in str(kb_new)
     assert "✅ Applied (Follow-up scheduled)" in str(kb_app)
 
     msg = format_lead_message(job.to_dict(), ev, status_label="applied")

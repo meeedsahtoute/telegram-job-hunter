@@ -19,6 +19,7 @@ from sources.remote_apis import fetch_remote_api_jobs
 async def fetch_all_sources(
     bounties_only: bool = False,
     fresh_only: bool = False,
+    linkedin_time_window: str | None = None,
 ) -> list[JobListing]:
     """Fetch jobs concurrently across ATS Sniper, LinkedIn Guest, Reddit, HN, Bounties & Remote APIs."""
     limits = httpx.Limits(max_keepalive_connections=16, max_connections=32)
@@ -30,7 +31,11 @@ async def fetch_all_sources(
 
         results = await asyncio.gather(
             fetch_ats_sniper_jobs(client),
-            fetch_linkedin_guest_jobs(client, fresh_only=fresh_only),
+            fetch_linkedin_guest_jobs(
+                client,
+                fresh_only=fresh_only,
+                time_window=linkedin_time_window,
+            ),
             fetch_reddit_jobs(client),
             fetch_hackernews_jobs(client),
             fetch_github_bounties(client),

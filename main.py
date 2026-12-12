@@ -9,6 +9,9 @@ import time
 from collections import Counter
 
 from bot.telegram_bot import run_polling_bot, run_scan_cycle, send_test_dashboard
+from config import MIN_MATCH_SCORE
+from core.ai_scorer import enrich_ranked_with_ai
+from core.cv_profile import load_master_cv
 from core.db import get_pool_ghost_history
 from core.filters import filter_candidates
 from core.intelligence import deduplicate_jobs_fuzzy
@@ -110,12 +113,18 @@ async def _run_dry_run() -> int:
     kept, fuzzy_dups = deduplicate_jobs_fuzzy(kept)
     ghost_history = get_pool_ghost_history(kept)
     evaluated = rank_and_analyze_jobs(kept, ghost_history=ghost_history)
+    await enrich_ranked_with_ai(
+        evaluated,
+        min_score=MIN_MATCH_SCORE,
+        master_cv=load_master_cv(),
+        max_ai_evals=10,
+    )
     verified = [item for item in evaluated if item["analysis"].get("should_alert", False)]
     shown = _pick_diverse_verified(evaluated, limit=5)
 
     print(
         f"\n[DRY RUN] Intelligence -> Fuzzy dedup removed: {fuzzy_dups} | "
-        f"{len(verified)} verified leads >= threshold. Showing top {len(shown)}:\n"
+        f"{len(verified)} verified leads >= {MIN_MATCH_SCORE}. Showing top {len(shown)}:\n"
     )
 
     for idx, item in enumerate(shown, start=1):
@@ -123,20 +132,22 @@ async def _run_dry_run() -> int:
         ev = item["analysis"]
         ghost_lvl = ev.get("ghost_risk_level", "Low")
         ghost_detail = f" ({ev['ghost_reason']})" if ev.get("ghost_reason") else ""
+        comp_flag = " [LOW COMPETITION]" if job.low_competition else ""
+        app_info = f"{job.applicant_count} applicants{comp_flag}" if job.applicant_count is not None else "n/a"
         print(
             f"=== Lead #{idx} | Score: {ev['match_score']}/100 | Freshness: {ev['freshness_label']} | Ghost: {ghost_lvl}{ghost_detail} ==="
         )
-        print(f"Source        : {job.source}")
+        print(f"Source        : {job.source} | Remote: {ev.get('remote_eligibility', 'Unclear')} | Applicants: {app_info}")
         print(f"Title         : {job.title}")
-        print(f"Task Category : {ev['task_category']} | Matched: {', '.join(ev['matched_skills'])}")
+        print(f"AI Fit        : {ev.get('fit_summary', '')}")
+        if ev.get("missing_skills"):
+            print(f"Missing Skills: {', '.join(ev['missing_skills'])}")
         print(f"Contact Type  : {ev['contact_method']}")
         if ev.get("extracted_email"):
             print(f"Direct Email  : {ev['extracted_email']}")
         print(f"Direct Action : {job.apply_url}")
         print(f"Listing URL   : {job.url}")
-        print(f"Budget        : {ev['budget']}")
-        print(f"Darija        : {ev['darija_summary']}")
-        print(f"Custom Pitch  : {ev['custom_pitch']}\n")
+        print(f"Budget        : {ev.get('salary_extracted') or ev['budget']}\n")
 
     return 0
 

@@ -91,6 +91,10 @@ class JobListing:
     extracted_email: str | None = None
     budget: str = "Not specified"
     tags: list[str] = field(default_factory=list)
+    location: str = ""
+    applicant_count: int | None = None
+    low_competition: bool = False
+    posted_ago: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

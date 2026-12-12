@@ -7,9 +7,12 @@ from sources.ats_sniper import (
     GREENHOUSE_SLUGS,
     LEVER_SLUGS,
     fetch_ats_sniper_jobs as fetch_ats_boards,
+    load_watchlist,
     parse_ashby_payload,
     parse_greenhouse_payload,
     parse_lever_payload,
+    save_watchlist,
+    update_watchlist,
 )
 
 __all__ = [
@@ -17,7 +20,10 @@ __all__ = [
     "GREENHOUSE_SLUGS",
     "LEVER_SLUGS",
     "fetch_ats_boards",
+    "load_watchlist",
     "parse_ashby_payload",
     "parse_greenhouse_payload",
     "parse_lever_payload",
+    "save_watchlist",
+    "update_watchlist",
 ]
